@@ -7,11 +7,18 @@ export default function Composer({
   webMode, onWebMode, agentMode, onAgentMode, models, modelChoice, onModelChoice,
   centered = false, personas = [], knowledgePacks = [],
   selectedPersona = null, onSelectPersona, selectedPacks = [], onTogglePack,
+  localFolder = "", onLocalFolderChange,
 }) {
   const [text, setText] = useState("");
   const [mentionQuery, setMentionQuery] = useState(null);
+  const [folderOpen, setFolderOpen] = useState(false);
+  const [folderDraft, setFolderDraft] = useState(localFolder);
   const fileInput = useRef(null);
   const textareaRef = useRef(null);
+
+  useEffect(() => {
+    setFolderDraft(localFolder || "");
+  }, [localFolder]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -190,6 +197,39 @@ export default function Composer({
             className="max-h-44 min-h-[38px] w-full resize-none bg-transparent text-[15px] leading-relaxed placeholder-[var(--text-muted)] focus:outline-none"
           />
 
+          {folderOpen && (
+            <div
+              style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-surface)" }}
+              className="mt-2 flex items-center gap-2 rounded-xl border px-3 py-1.5"
+            >
+              <input
+                type="text"
+                value={folderDraft}
+                onChange={(e) => setFolderDraft(e.target.value)}
+                placeholder="Paste local folder path (e.g. C:\path\to\repo)"
+                style={{ color: "var(--text-primary)" }}
+                className="min-w-0 flex-1 bg-transparent font-mono text-xs placeholder-[var(--text-muted)] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => { onLocalFolderChange?.(folderDraft.trim()); setFolderOpen(false); }}
+                style={{ backgroundColor: "var(--accent)" }}
+                className="rounded-lg px-2.5 py-1 text-xs font-medium text-white"
+              >
+                Link
+              </button>
+              {localFolder && (
+                <button
+                  type="button"
+                  onClick={() => { setFolderDraft(""); onLocalFolderChange?.(""); setFolderOpen(false); }}
+                  style={{ color: "var(--text-muted)" }}
+                  className="rounded-lg px-2 py-1 text-xs hover:bg-[var(--bg-hover)]"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          )}
           <div className="mt-2 flex flex-wrap items-center justify-between gap-2 pt-1">
             <div className="flex items-center gap-1.5">
               <button
@@ -234,6 +274,20 @@ export default function Composer({
               >
                 <span>🌐</span>
                 <span className="hidden sm:inline">{webMode === "always" ? "Web On" : webMode === "off" ? "Web Off" : "Web Auto"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setFolderOpen((v) => !v)}
+                style={{
+                  borderColor: localFolder ? "var(--accent)" : "var(--border-subtle)",
+                  color: localFolder ? "var(--accent)" : "var(--text-muted)",
+                  backgroundColor: localFolder ? "rgba(217, 119, 87, 0.12)" : "transparent",
+                }}
+                className="flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs transition duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                title={localFolder ? `Linked folder: ${localFolder}` : "Link local folder (HITL edits)"}
+              >
+                <span>📁</span>
+                <span className="hidden sm:inline">{localFolder ? "Folder Linked" : "Folder"}</span>
               </button>
             </div>
 

@@ -43,6 +43,9 @@ export const api = {
   personas: () => request("/personas"),
   createPersona: (payload) => request("/personas", { method: "POST", body: payload }),
   deletePersona: (id) => request(`/personas/${id}`, { method: "DELETE" }),
+  linkLocalFolder: (id, folder_path) => request(`/chats/${id}/local-folder`, { method: "POST", body: { folder_path } }),
+  approveLocalEdit: (editId) => request(`/local-edits/${editId}/approve`, { method: "POST" }),
+  rejectLocalEdit: (editId) => request(`/local-edits/${editId}/reject`, { method: "POST" }),
   rename: (id, title) => request(`/chats/${id}`, { method: "PATCH", body: { title } }),
   remove: (id) => request(`/chats/${id}`, { method: "DELETE" }),
 };

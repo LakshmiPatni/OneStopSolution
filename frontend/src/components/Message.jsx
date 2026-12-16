@@ -3,6 +3,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { isImage } from "../files.js";
 import AgentActivity from "./AgentActivity.jsx";
+import LocalEditCards from "./LocalEditCard.jsx";
 import ProjectArtifacts from "./ProjectArtifacts.jsx";
 import SourcePills, { SourceStrip } from "./SourcePills.jsx";
 
@@ -253,6 +254,7 @@ export default function Message({ message, index, busy, onCopy, onRegenerate, on
             steps={message.meta?.steps}
             onOpenCanvas={onOpenCanvas}
           />
+          <LocalEditCards edits={message.meta?.proposed_edits} />
           <div className="prose max-w-none text-[15px] leading-[1.65] prose-pre:p-0 prose-code:before:content-none prose-code:after:content-none">
             <ReactMarkdown
               remarkPlugins={[remarkGfm]}

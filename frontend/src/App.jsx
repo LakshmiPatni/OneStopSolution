@@ -42,6 +42,7 @@ export default function App() {
   const [knowledgePacks, setKnowledgePacks] = useState([]);
   const [selectedPersona, setSelectedPersona] = useState(null);
   const [selectedPacks, setSelectedPacks] = useState([]);
+  const [localFolder, setLocalFolder] = useState("");
   const abortRef = useRef(null);
   const bottomRef = useRef(null);
   const dragDepth = useRef(0);
@@ -100,6 +101,7 @@ export default function App() {
     setMessages([]);
     setPending([]);
     setActiveProject(null);
+    setLocalFolder("");
     setError("");
   }, []);
 
@@ -166,6 +168,7 @@ export default function App() {
     try {
       const conv = await api.conversation(id);
       setActiveId(id);
+      setLocalFolder(conv.local_folder_path || "");
       setMessages(conv.messages.map((m) => ({ role: m.role, content: m.content, meta: m.meta })));
       setPending([]);
       try {
@@ -219,7 +222,7 @@ export default function App() {
 
     const controller = new AbortController();
     abortRef.current = controller;
-    const acc = { cid: activeId, content: "", meta: null, steps: [] };
+    const acc = { cid: activeId, content: "", meta: null, steps: [], proposed_edits: [] };
 
     const patchLast = (fn) =>
       setMessages((prev) => {
@@ -240,6 +243,7 @@ export default function App() {
       web_mode: webMode,
       persona_id: selectedPersona?.id || null,
       knowledge_pack_ids: selectedPacks.map((p) => p.id),
+      local_folder_path: localFolder || null,
     };
 
     try {
@@ -266,6 +270,10 @@ export default function App() {
             acc.meta = { ...(acc.meta || {}), media: data };
             patchLast((last) => ({ meta: { ...(last.meta || {}), media: data } }));
           },
+          proposed_edit: (data) => {
+            acc.proposed_edits = [...acc.proposed_edits, data];
+            patchLast((last) => ({ meta: { ...(last.meta || {}), proposed_edits: acc.proposed_edits } }));
+          },
           token: ({ text: delta }) => {
             acc.content += delta;
             patchLast((last) => ({ content: last.content + delta }));
@@ -280,6 +288,7 @@ export default function App() {
               sources: data.sources || [],
               is_research: Boolean(data.is_research),
               project: data.project || acc.meta?.project,
+              proposed_edits: data.proposed_edits || acc.proposed_edits || [],
             };
             patchLast((last) => ({ streaming: false, meta: { ...last.meta, ...acc.meta } }));
           },
@@ -379,6 +388,18 @@ export default function App() {
     selectedPacks,
     onTogglePack: (pk) =>
       setSelectedPacks((prev) => (prev.some((x) => x.id === pk.id) ? prev.filter((x) => x.id !== pk.id) : [...prev, pk])),
+    localFolder,
+    onLocalFolderChange: async (folderPath) => {
+      setLocalFolder(folderPath);
+      if (activeId) {
+        try {
+          const res = await api.linkLocalFolder(activeId, folderPath);
+          setLocalFolder(res.local_folder_path || "");
+        } catch (e) {
+          setError(e.message);
+        }
+      }
+    },
   };
 
   return (

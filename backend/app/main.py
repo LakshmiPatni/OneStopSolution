@@ -19,7 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from app import agents, attachments, db, knowledge, media, mediator, research, runner, sandbox, workspace
+from app import agents, attachments, db, knowledge, local_repo, media, mediator, research, runner, sandbox, workspace
 from app.attachments import AttachmentError, build_user_content
 from app.providers import (
     EFFORT_SETTINGS,
@@ -106,6 +106,7 @@ class ChatRequest(BaseModel):
     web_mode: Literal["auto", "always", "off"] = "auto"  # live web search: detect, always, or never
     knowledge_pack_ids: list[str] = Field(default_factory=list)
     persona_id: str | None = None
+    local_folder_path: str | None = None
 
 
 class KnowledgePackCreate(BaseModel):
@@ -135,7 +136,12 @@ class ChatResponse(BaseModel):
 
 
 class RenameRequest(BaseModel):
-    title: str = Field(min_length=1, max_length=80)
+    title: str | None = Field(default=None, min_length=1, max_length=80)
+    local_folder_path: str | None = None
+
+
+class LocalFolderRequest(BaseModel):
+    folder_path: str = Field(default="", max_length=500)
 
 
 class NewConversation(BaseModel):
@@ -619,9 +625,62 @@ def delete_persona(persona_id: str):
 @app.patch("/api/conversations/{cid}")
 @app.patch("/api/chats/{cid}")
 def rename_conversation(cid: str, body: RenameRequest):
-    if not db.rename_conversation(cid, body.title):
+    if not db.conversation_exists(cid):
         raise HTTPException(status_code=404, detail="Conversation not found")
-    return {"ok": True}
+    if body.title is not None:
+        db.rename_conversation(cid, body.title)
+    if body.local_folder_path is not None:
+        if body.local_folder_path.strip():
+            try:
+                root = local_repo.validate_folder_path(body.local_folder_path)
+                db.set_local_folder(cid, str(root))
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+        else:
+            db.set_local_folder(cid, None)
+    return {"ok": True, "local_folder_path": db.get_local_folder(cid)}
+
+
+@app.post("/api/chats/{cid}/local-folder")
+def link_local_folder(cid: str, body: LocalFolderRequest):
+    if not db.conversation_exists(cid):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    if not body.folder_path.strip():
+        db.set_local_folder(cid, None)
+        return {"ok": True, "local_folder_path": None, "files": []}
+    try:
+        root = local_repo.validate_folder_path(body.folder_path)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    db.set_local_folder(cid, str(root))
+    files = local_repo.list_local_files(str(root))
+    return {"ok": True, "local_folder_path": str(root), "files": [f["path"] for f in files]}
+
+
+@app.get("/api/chats/{cid}/local-edits")
+def list_local_edits(cid: str):
+    if not db.conversation_exists(cid):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return db.list_pending_edits(cid)
+
+
+@app.post("/api/local-edits/{edit_id}/approve")
+def approve_local_edit(edit_id: str):
+    try:
+        return local_repo.apply_approved_edit(edit_id)
+    except ValueError as e:
+        msg = str(e)
+        code = 404 if "not found" in msg.lower() else (403 if "blocked" in msg.lower() or "escapes" in msg.lower() else 400)
+        raise HTTPException(status_code=code, detail=msg)
+
+
+@app.post("/api/local-edits/{edit_id}/reject")
+def reject_local_edit(edit_id: str):
+    try:
+        return local_repo.reject_pending_edit(edit_id)
+    except ValueError as e:
+        code = 404 if "not found" in str(e).lower() else 400
+        raise HTTPException(status_code=code, detail=str(e))
 
 
 @app.delete("/api/conversations/{cid}")
@@ -925,6 +984,93 @@ async def chat_stream(req: ChatRequest):
             except Exception as exc:
                 yield step("tool-loop-warn", "warn", "2. Tool Loop",
                            f"Tool loop failed ({type(exc).__name__}); falling back to standard pipeline")
+
+        # ---- 1d. Scoped Local Folder Editing (Phase 4B: Cline-style Human-in-the-Loop)
+        if req.local_folder_path is not None:
+            if req.local_folder_path.strip():
+                try:
+                    lroot = local_repo.validate_folder_path(req.local_folder_path)
+                    db.set_local_folder(cid, str(lroot))
+                except ValueError as e:
+                    yield step("local-folder", "warn", "2. Local Folder", str(e))
+            else:
+                db.set_local_folder(cid, None)
+
+        linked_folder = db.get_local_folder(cid)
+        if linked_folder:
+            try:
+                local_files = local_repo.list_local_files(linked_folder)
+            except ValueError as e:
+                local_files = []
+                yield step("local-folder", "warn", "2. Local Folder", str(e))
+
+            if local_files:
+                yield step("local-map", "running", "2. Scoped Local Repo",
+                           f"Mapping {len(local_files)} safe files in linked folder (read-only proposal)")
+                lstart = time.monotonic()
+                l_repo_map = local_repo.build_local_repo_map(linked_folder)
+                l_rel_files = agents.pick_relevant_files(text, local_files, limit=2)
+                l_rel_block = "\n\n".join(
+                    f"### {rf['path']}\n```{rf['language']}\n{rf['content'][:5000]}\n```"
+                    for rf in l_rel_files
+                )
+                l_prompt = agents.EDIT_FOLLOWUP_INSTRUCTIONS.format(
+                    repo_map=l_repo_map,
+                    relevant_files=l_rel_block,
+                    user_request=(
+                        f"{text}\n\n"
+                        "IMPORTANT: You are proposing edits to a user's local folder. "
+                        "Never target `.git`, `.venv`, `node_modules`, `__pycache__`, `.env*`, or `../` paths. "
+                        "Use `### Edit: relative/path` with `<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE` blocks."
+                    ),
+                )
+                reg = await live_registry()
+                executors = list(decision.ranked)
+                if not is_offline:
+                    extra = [s for s in pick_specs(reg, ["groq-gpt-oss-120b", "nim-minimax-m3.1-flash", "groq-qwen3.8-27b", "gemini-3.5-flash-lite"]) if s.id not in {e.id for e in executors}]
+                    executors.extend(extra)
+
+                fspec, raw_edit, fatts = await run_with_failover(
+                    executors, [{"role": "user", "content": l_prompt}], "medium"
+                )
+                sr_list = workspace.parse_search_replace_blocks(raw_edit)
+                proposed_edits: list[dict] = []
+                blocked_notes: list[str] = []
+                for sr in sr_list:
+                    try:
+                        prev = local_repo.preview_search_replace(linked_folder, sr["path"], sr["blocks"])
+                    except ValueError as ve:
+                        blocked_notes.append(f"{sr['path']}: {ve}")
+                        continue
+                    if prev["ok"]:
+                        pe = db.create_pending_edit(cid, prev["path"], prev["before_content"], prev["after_content"])
+                        proposed_edits.append(pe)
+                        yield sse("proposed_edit", pe)
+                    else:
+                        blocked_notes.append(f"{sr['path']}: {prev.get('error', 'did not match')}")
+
+                lms = round((time.monotonic() - lstart) * 1000)
+                detail_msg = (
+                    f"Proposed {len(proposed_edits)} edit(s) awaiting approval"
+                    if proposed_edits
+                    else ("; ".join(blocked_notes) or "No edits proposed")
+                )
+                yield step("local-map", "done" if proposed_edits else "warn", "2. Scoped Local Repo",
+                           detail_msg, model_used=fspec.name, duration_ms=lms)
+                yield sse("route", {**route_info(decision, fspec, cid), "failover_attempts": fatts})
+                yield sse("token", {"text": raw_edit})
+                total = round((time.monotonic() - t0) * 1000)
+                info = route_info(decision, fspec, cid)
+                db.add_message(cid, "assistant", raw_edit, {
+                    **info, "attempts": fatts, "latency_ms": total, "ttft_ms": total,
+                    "steps": list(steps), "proposed_edits": proposed_edits,
+                })
+                yield sse("done", {
+                    "conversation_id": cid, "model_id": fspec.id,
+                    "latency_ms": total, "ttft_ms": total, "attempts": fatts,
+                    "chars": len(raw_edit), "sources": [], "proposed_edits": proposed_edits,
+                })
+                return
 
         # ---- 2. live web search (manual toggle, or auto-detected current events)
         # Auto mode does not search when files are attached: the answer should come from the attachment.

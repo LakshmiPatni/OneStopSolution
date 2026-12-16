@@ -15,9 +15,20 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
+    local_folder_path TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pending_local_edits (
+    id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    rel_path TEXT NOT NULL,
+    before_content TEXT NOT NULL,
+    after_content TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pending_edits_chat ON pending_local_edits(chat_id, created_at);
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -53,6 +64,9 @@ def _connect() -> sqlite3.Connection:
 def init_db() -> None:
     with closing(_connect()) as conn, conn:
         conn.executescript(SCHEMA)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+        if "local_folder_path" not in cols:
+            conn.execute("ALTER TABLE conversations ADD COLUMN local_folder_path TEXT")
 
 
 # ---------------------------------------------------------------- conversations
@@ -107,6 +121,61 @@ def get_conversation(cid: str) -> dict | None:
 def rename_conversation(cid: str, title: str) -> bool:
     with closing(_connect()) as conn, conn:
         cur = conn.execute("UPDATE conversations SET title = ? WHERE id = ?", (title.strip()[:80], cid))
+        return cur.rowcount > 0
+
+
+def set_local_folder(cid: str, folder_path: str | None) -> bool:
+    val = folder_path.strip() if folder_path and folder_path.strip() else None
+    with closing(_connect()) as conn, conn:
+        cur = conn.execute("UPDATE conversations SET local_folder_path = ? WHERE id = ?", (val, cid))
+        return cur.rowcount > 0
+
+
+def get_local_folder(cid: str) -> str | None:
+    with closing(_connect()) as conn:
+        row = conn.execute("SELECT local_folder_path FROM conversations WHERE id = ?", (cid,)).fetchone()
+        return row["local_folder_path"] if row else None
+
+
+def create_pending_edit(chat_id: str, rel_path: str, before_content: str, after_content: str) -> dict:
+    eid = uuid.uuid4().hex[:12]
+    ts = now()
+    with closing(_connect()) as conn, conn:
+        conn.execute(
+            """INSERT INTO pending_local_edits
+               (id, chat_id, rel_path, before_content, after_content, status, created_at)
+               VALUES (?, ?, ?, ?, ?, 'pending', ?)""",
+            (eid, chat_id, rel_path, before_content, after_content, ts),
+        )
+    return {
+        "id": eid,
+        "chat_id": chat_id,
+        "rel_path": rel_path,
+        "before_content": before_content,
+        "after_content": after_content,
+        "status": "pending",
+        "created_at": ts,
+    }
+
+
+def get_pending_edit(edit_id: str) -> dict | None:
+    with closing(_connect()) as conn:
+        row = conn.execute("SELECT * FROM pending_local_edits WHERE id = ?", (edit_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def list_pending_edits(chat_id: str) -> list[dict]:
+    with closing(_connect()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM pending_local_edits WHERE chat_id = ? ORDER BY created_at ASC",
+            (chat_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def update_pending_edit_status(edit_id: str, status: str) -> bool:
+    with closing(_connect()) as conn, conn:
+        cur = conn.execute("UPDATE pending_local_edits SET status = ? WHERE id = ?", (status, edit_id))
         return cur.rowcount > 0
 
 
