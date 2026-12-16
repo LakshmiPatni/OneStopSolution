@@ -890,8 +890,10 @@ async def chat_stream(req: ChatRequest):
                     sr_list = workspace.parse_search_replace_blocks(raw_edit)
                     touched_paths: list[str] = []
                     revised_files: list[dict] = []
+                    changed_files: list[dict] = []
 
                     for sr in sr_list:
+                        before_content = existing_map.get(sr["path"], "")
                         res_sr = workspace.apply_search_replace(cid, sr["path"], sr["blocks"])
                         if res_sr["ok"]:
                             touched_paths.append(res_sr["path"])
@@ -900,6 +902,7 @@ async def chat_stream(req: ChatRequest):
                                 "language": res_sr["path"].rsplit(".", 1)[-1],
                                 "content": res_sr["content"],
                             })
+                            changed_files.append({"path": res_sr["path"], "before": before_content, "after": res_sr["content"]})
                         else:
                             # Fallback to full-file rewrite for this single file if SEARCH block missed
                             orig = existing_map.get(sr["path"], "")
@@ -917,6 +920,7 @@ async def chat_stream(req: ChatRequest):
                             workspace.write_files(cid, [gf])
                             touched_paths.append(sr["path"])
                             revised_files.append(gf)
+                            changed_files.append({"path": sr["path"], "before": orig, "after": rw_code})
 
                     # Also handle any brand-new `### File:` blocks
                     new_file_re = re.compile(r"^###\s+File:\s*`?([^\r\n`]+?)`?\s*\r?\n```([^\r\n]*)\r?\n(.*?)```", re.M | re.S)
@@ -959,7 +963,7 @@ async def chat_stream(req: ChatRequest):
                         all_files = workspace.list_files(cid)
                         total = round((time.monotonic() - t0) * 1000)
                         ttft_ms = total
-                        project_meta = {"project_name": "workspace", "files": all_files}
+                        project_meta = {"project_name": "workspace", "files": all_files, "changed_files": changed_files}
                         info = route_info(decision, fspec, cid)
                         db.add_message(cid, "assistant", raw_edit, {
                             **info, "attempts": fatts, "latency_ms": total, "ttft_ms": ttft_ms,

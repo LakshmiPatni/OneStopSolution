@@ -104,13 +104,15 @@ export default function ProjectArtifacts({ content, project, steps, onOpenCanvas
   if (files.length === 0) return null;
 
   const projectName = project?.project_name || (files[0].path.includes("/") ? files[0].path.split("/")[0] : "project");
+  const changedFiles = project?.changed_files || [];
   const verifyStep = steps?.find((s) => s.step_id === "project-verify" || s.step_id === "sandbox");
   const verifiedOk = verifyStep?.status === "done";
+  const defaultTab = changedFiles.length > 0 ? "diff" : (previewHtml ? "preview" : "code");
 
   return (
     <button
       type="button"
-      onClick={() => onOpenCanvas?.({ project_name: projectName, files, verified: verifiedOk, initialTab: previewHtml ? "preview" : "code" })}
+      onClick={() => onOpenCanvas?.({ project_name: projectName, files, changed_files: changedFiles, verified: verifiedOk, initialTab: defaultTab })}
       style={{
         backgroundColor: "var(--bg-surface)",
         borderColor: "var(--border-subtle)",
@@ -135,6 +137,11 @@ export default function ProjectArtifacts({ content, project, steps, onOpenCanvas
             >
               {files.length} {files.length === 1 ? "file" : "files"}
             </span>
+            {changedFiles.length > 0 && (
+              <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-400">
+                {changedFiles.length} edited
+              </span>
+            )}
             {verifiedOk && (
               <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-400">
                 ✓ Verified

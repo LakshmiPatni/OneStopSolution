@@ -10,12 +10,52 @@ function guessLang(path, explicit) {
   return { js: "javascript", jsx: "jsx", ts: "typescript", tsx: "tsx", py: "python", css: "css", html: "html", json: "json", md: "markdown" }[ext] || "text";
 }
 
+function computeLineDiff(before = "", after = "") {
+  const a = before.split(/\r?\n/);
+  const b = after.split(/\r?\n/);
+  const m = a.length;
+  const n = b.length;
+  // Standard LCS DP for clean line-by-line diff
+  const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+  const out = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      out.push({ type: "ctx", text: a[i] });
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      out.push({ type: "del", text: a[i] });
+      i += 1;
+    } else {
+      out.push({ type: "add", text: b[j] });
+      j += 1;
+    }
+  }
+  while (i < m) out.push({ type: "del", text: a[i++] });
+  while (j < n) out.push({ type: "add", text: b[j++] });
+  return out;
+}
+
 export default function CanvasPanel({ project, onClose }) {
   const [files, setFiles] = useState(project?.files || []);
+  const changedFiles = project?.changed_files || [];
   const projectName = project?.project_name || "project";
   const previewHtml = useMemo(() => buildPreviewHtml(files), [files]);
 
-  const [tab, setTab] = useState(project?.initialTab === "preview" && previewHtml ? "preview" : "code");
+  const [tab, setTab] = useState(
+    project?.initialTab === "diff" && changedFiles.length > 0
+      ? "diff"
+      : project?.initialTab === "preview" && previewHtml
+        ? "preview"
+        : "code",
+  );
   const [selectedPath, setSelectedPath] = useState(files[0]?.path || null);
   const [editingCode, setEditingCode] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -24,9 +64,12 @@ export default function CanvasPanel({ project, onClose }) {
 
   useEffect(() => {
     const nextFiles = project?.files || [];
+    const nextChanged = project?.changed_files || [];
     setFiles(nextFiles);
     const hasHtml = Boolean(buildPreviewHtml(nextFiles));
-    setTab(project?.initialTab === "preview" && hasHtml ? "preview" : "code");
+    if (project?.initialTab === "diff" && nextChanged.length > 0) setTab("diff");
+    else if (project?.initialTab === "preview" && hasHtml) setTab("preview");
+    else setTab("code");
     setSelectedPath(nextFiles[0]?.path || null);
     setEditingCode(false);
   }, [project]);
@@ -78,21 +121,23 @@ export default function CanvasPanel({ project, onClose }) {
         </div>
 
         <div className="flex items-center gap-1.5">
-          {previewHtml && (
+          {(previewHtml || changedFiles.length > 0) && (
             <div
               style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-app)" }}
               className="flex rounded-lg border p-0.5 text-xs"
             >
-              <button
-                onClick={() => setTab("preview")}
-                style={{
-                  backgroundColor: tab === "preview" ? "var(--bg-surface)" : "transparent",
-                  color: tab === "preview" ? "var(--text-primary)" : "var(--text-muted)",
-                }}
-                className="rounded-md px-2.5 py-1 font-medium transition"
-              >
-                Preview
-              </button>
+              {previewHtml && (
+                <button
+                  onClick={() => setTab("preview")}
+                  style={{
+                    backgroundColor: tab === "preview" ? "var(--bg-surface)" : "transparent",
+                    color: tab === "preview" ? "var(--text-primary)" : "var(--text-muted)",
+                  }}
+                  className="rounded-md px-2.5 py-1 font-medium transition"
+                >
+                  Preview
+                </button>
+              )}
               <button
                 onClick={() => setTab("code")}
                 style={{
@@ -103,6 +148,18 @@ export default function CanvasPanel({ project, onClose }) {
               >
                 Code
               </button>
+              {changedFiles.length > 0 && (
+                <button
+                  onClick={() => setTab("diff")}
+                  style={{
+                    backgroundColor: tab === "diff" ? "var(--bg-surface)" : "transparent",
+                    color: tab === "diff" ? "var(--accent)" : "var(--text-muted)",
+                  }}
+                  className="rounded-md px-2.5 py-1 font-medium transition"
+                >
+                  Diff
+                </button>
+              )}
             </div>
           )}
           <button
@@ -135,7 +192,46 @@ export default function CanvasPanel({ project, onClose }) {
         <div className="border-b border-red-900/40 bg-red-950/30 px-4 py-1.5 text-xs text-red-300">{downloadErr}</div>
       )}
 
-      {tab === "preview" && previewHtml ? (
+      {tab === "diff" && changedFiles.length > 0 ? (
+        <div className="min-h-0 flex-1 space-y-4 overflow-auto p-4" style={{ backgroundColor: "var(--code-bg)" }}>
+          {changedFiles.map((cf) => {
+            const rows = computeLineDiff(cf.before, cf.after);
+            return (
+              <div
+                key={cf.path}
+                style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-surface)" }}
+                className="overflow-hidden rounded-xl border"
+              >
+                <div
+                  style={{ borderColor: "var(--border-subtle)", color: "var(--text-primary)" }}
+                  className="border-b px-3.5 py-2 font-mono text-xs font-medium"
+                >
+                  {cf.path}
+                </div>
+                <pre className="m-0 overflow-x-auto py-2 font-mono text-[12px] leading-relaxed">
+                  {rows.map((r, idx) => (
+                    <div
+                      key={idx}
+                      className={
+                        r.type === "add"
+                          ? "bg-emerald-500/15 px-3.5 text-emerald-300"
+                          : r.type === "del"
+                            ? "bg-red-500/15 px-3.5 text-red-300"
+                            : "px-3.5 text-[var(--text-muted)]"
+                      }
+                    >
+                      <span className="mr-2 select-none opacity-70">
+                        {r.type === "add" ? "+" : r.type === "del" ? "-" : " "}
+                      </span>
+                      {r.text}
+                    </div>
+                  ))}
+                </pre>
+              </div>
+            );
+          })}
+        </div>
+      ) : tab === "preview" && previewHtml ? (
         <iframe
           sandbox="allow-scripts"
           srcDoc={previewHtml}
