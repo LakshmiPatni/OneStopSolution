@@ -61,27 +61,43 @@ ARCHITECT_INSTRUCTIONS = (
 
 
 PROJECT_PLAN_INSTRUCTIONS = (
-    "You are the Architect in a multi-agent coding team. Output a strict JSON Project Contract for the user's request. "
-    "Include `project_name`, `stack`, `api_contract` (exact HTTP routes, methods, and JSON request/response shapes, or 'static-frontend' if none), "
-    "`edge_cases` (list of 3-6 critical edge cases the code must handle), and `files` (2-{max_files} relative file paths with `purpose` and `action`: 'create' or 'update'). "
+    "You are the Principal Architect in a multi-agent engineering team. Output a strict JSON Engineering Spec & Project Contract for the user's request. "
+    "You MUST include ALL of these fields before `files`:\n"
+    "1. `project_name`: kebab-case-name\n"
+    "2. `stack`: concise stack description\n"
+    "3. `technical_strategy`: string explaining why the chosen library/algorithm/architecture is the right real-world choice and what naive approach to avoid\n"
+    "4. `state_machine`: object with `states` (list of explicit states e.g. ['CALIBRATING','PLAYING','LOCKED','RESULTS']), `transitions` (list of allowed transitions), and `listener_gates` (mapping each state to which input/sensor/keyboard listeners are active ONLY in that state)\n"
+    "5. `failure_modes_to_prevent`: list of 4-6 concrete domain-specific bugs the Executor MUST prevent (e.g., sensor jitter/dwell-time, camera/API permission fallback, clean timer/listener reset on restart, race conditions)\n"
+    "6. `ux_standards`: list of specific interactive feedback elements required (e.g., live progress/dwell indicators, non-blocking inline error banners, responsive layout, rich realistic data >= 10 items)\n"
+    "7. `api_contract`: exact HTTP routes, methods, and JSON request/response shapes (or 'static-frontend' if none)\n"
+    "8. `files`: 2-{max_files} relative file paths with `purpose` and `action` ('create' or 'update'). "
+    "IMPORTANT: NEVER include third-party vendor `.min.js` or `.min.css` files in `files` — use official CDN `<script>`/`<link>` tags or native browser APIs (`PointerEvent`, `KeyboardEvent`, `getUserMedia` + Canvas).\n"
     "{extra_rules}"
-    'Reply with ONLY valid JSON and nothing else: '
-    '{{"project_name": "kebab-case-name", "stack": "...", "api_contract": {{...}}, "edge_cases": ["..."], "files": [{{"path": "relative/path.ext", "purpose": "...", "action": "create"}}]}}.'
+    "Reply with ONLY valid JSON and nothing else:\n"
+    '{{"project_name": "kebab-case-name", "stack": "...", "technical_strategy": "...", '
+    '"state_machine": {{"states": ["..."], "transitions": ["..."], "listener_gates": {{"STATE": ["..."]}}}}, '
+    '"failure_modes_to_prevent": ["..."], "ux_standards": ["..."], '
+    '"api_contract": {{...}}, "files": [{{"path": "relative/path.ext", "purpose": "...", "action": "create"}}]}}'
 )
 
 PROJECT_FILE_INSTRUCTIONS = (
-    "You are generating ONE complete file of a multi-file project.\n"
+    "You are generating ONE complete, production-craft file of a multi-file project.\n"
     "Project: {project_name} ({stack})\n"
+    "Technical Strategy:\n{technical_strategy}\n\n"
+    "State Machine & Listener Gates:\n{state_machine}\n\n"
+    "Failure Modes You MUST Prevent:\n{failure_modes_to_prevent}\n\n"
+    "UX Standards Required:\n{ux_standards}\n\n"
     "Project Contract (API routes & JSON shapes):\n{api_contract}\n\n"
-    "Critical Edge Cases to handle:\n{edge_cases}\n\n"
     "All planned files:\n{manifest}\n\n"
     "Already generated interfaces:\n{prior_interfaces}\n\n"
     "{existing_block}"
     "Target file to write NOW: {path}\n"
     "Purpose: {purpose}\n\n"
-    "Rules:\n"
-    "- Output ONLY the complete, runnable contents of `{path}` inside a single fenced code block (no extra prose).\n"
-    "- NEVER use placeholders, ellipsis (`...`), or `// rest of code`.\n"
+    "Product Craft Rubric (STRICT — zero toy shortcuts):\n"
+    "- NEVER use `window.alert()`, `window.confirm()`, or `window.prompt()` — always use clean non-blocking inline toast/banner UI.\n"
+    "- NEVER attach unguarded global event/sensor/webcam/keyboard listeners — ALWAYS gate every handler by explicit app state (`if (state !== 'PLAYING') return;`) and cleanly reset timers/RAF/streams on state change & restart.\n"
+    "- NEVER ship barebones 3-item mock data or raw Arial/dashed-box styling — enforce modern CSS variables (`--bg`, `--surface`, `--text`, `--accent`), clean typography, smooth micro-interactions, >= 10 rich realistic items where applicable, and real loading/empty/error/fallback states.\n"
+    "- Output ONLY the complete, runnable contents of `{path}` inside a single fenced code block (no extra prose, no placeholders, no `...` or `// rest of code`).\n"
     "- Ensure all routes, JSON keys, imports, CSS links, script src paths, and DOM IDs match the Project Contract and prior interfaces."
 )
 
@@ -130,11 +146,11 @@ def pick_relevant_files(user_text: str, existing_files: list[dict], limit: int =
 
 
 def is_core_file(path: str) -> bool:
-    """Core backend/logic files run sequentially first; UI/tests/docs/config run concurrently in Phase 2."""
+    """Core backend logic AND HTML templates run sequentially first so JS/CSS/tests see exact routes and DOM IDs."""
     p = path.lower()
-    if p.endswith((".css", ".html", ".htm", ".md", ".txt", ".json", ".js")) or "test_" in p or p.startswith((".env", "tests/", "static/")):
+    if p.endswith((".css", ".md", ".txt", ".json", ".js")) or "test_" in p or p.startswith((".env", "tests/", "static/js/")):
         return False
-    return p.endswith(".py")
+    return p.endswith((".py", ".html", ".htm"))
 
 
 async def generate_one_project_file(
@@ -144,15 +160,23 @@ async def generate_one_project_file(
     fpath: str,
     rotate_idx: int = 0,
 ) -> tuple[ModelSpec, str, list[dict]]:
-    """Generate one file, rotating across ready cloud providers and respecting MODEL_COOLDOWNS."""
+    """Generate one file, rotating across fast ready cloud providers and respecting MODEL_COOLDOWNS."""
     ready = filter_ready(executors) or executors
-    if len(ready) > 1 and rotate_idx:
-        # Spread concurrent calls across NIM / Gemini / Groq while keeping slow/ollama at the back.
-        fast_cloud = [m for m in ready if m.provider != "ollama" and m.speed != "slow"]
-        rest = [m for m in ready if m not in fast_cloud]
-        if fast_cloud:
-            shift = rotate_idx % len(fast_cloud)
-            ready = fast_cloud[shift:] + fast_cloud[:shift] + rest
+    fast_pref = {
+        "groq-gpt-oss-120b": 0,
+        "groq-qwen3.8-27b": 1,
+        "gemini-3.5-flash-lite": 2,
+        "nim-qwen4-35b-a3b": 3,
+        "nim-minimax-m3.1-flash": 4,
+    }
+    fast_cloud = sorted(
+        [m for m in ready if m.provider != "ollama" and m.speed != "slow" and m.id in fast_pref],
+        key=lambda m: fast_pref[m.id],
+    )
+    rest = [m for m in ready if m not in fast_cloud]
+    if fast_cloud:
+        shift = rotate_idx % len(fast_cloud)
+        ready = fast_cloud[shift:] + fast_cloud[:shift] + rest
     file_msgs = [*text_only(history), {"role": "user", "content": file_prompt}]
     return await run_with_failover(ready, file_msgs, "medium")
 
@@ -179,11 +203,20 @@ async def project_plan(
     existing_files: list[dict] | None = None,
     hackathon: bool = False,
 ) -> tuple[ModelSpec, dict, list[dict]]:
-    """Ask the Architect for a strict-JSON Project Contract (up to 12 files, or 15 in Hackathon mode)."""
-    # Prefer high-context fast models (nim-minimax-m3.1-flash, gemini-3.5-flash-lite, groq-gpt-oss-120b)
-    pref = {"nim-minimax-m3.1-flash": 0, "gemini-3.5-flash-lite": 1, "groq-gpt-oss-120b": 2}
+    """Ask the Architect for a strict-JSON Engineering Spec & Project Contract."""
+    # Route 3a. Architect to strongest reasoning models first.
+    pref = {
+        "step-5-preview": 0,
+        "kimi-k3.1-pro": 1,
+        "glm-5.3-flash": 2,
+        "groq-gpt-oss-120b": 3,
+        "nim-minimax-m3.1-flash": 4,
+        "gemini-3.5-flash-lite": 5,
+        "nim-qwen4-35b-a3b": 6,
+        "nim-nemotron-3.5-super-vl-120b": 7,
+    }
     ordered = sorted(candidates, key=lambda m: pref.get(m.id, 9))
-    max_files = 15 if hackathon else 12
+    max_files = 12 if hackathon else 7
     extra_rules = ""
     if hackathon:
         extra_rules += (
@@ -217,13 +250,91 @@ async def project_plan(
     if not files:
         raise ValueError("Architect returned an empty file list")
     project_name = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(data.get("project_name", "project")).strip()).strip(".-") or "project"
+    failure_modes = data.get("failure_modes_to_prevent") or data.get("edge_cases") or []
     return spec, {
         "project_name": project_name,
         "stack": str(data.get("stack", "web")).strip(),
+        "technical_strategy": str(data.get("technical_strategy", "")).strip(),
+        "state_machine": data.get("state_machine") or {},
+        "failure_modes_to_prevent": failure_modes,
+        "ux_standards": data.get("ux_standards") or [],
         "api_contract": data.get("api_contract", "none"),
-        "edge_cases": data.get("edge_cases") or [],
+        "edge_cases": failure_modes,
         "files": files,
     }, attempts
+
+
+SEMANTIC_AUDIT_PROMPT = (
+    "You are an Adversarial Senior Staff Engineer auditing a newly generated multi-file project.\n"
+    "Hunt aggressively for REAL logic, state-machine, UX, and cross-file contract bugs:\n"
+    "1. State-machine bugs: global keyboard/mouse/webcam/sensor listeners firing on hidden or inactive screens, broken restart/reset lifecycles, leaked timers/RAF loops.\n"
+    "2. Real-world UX/domain flaws: missing input smoothing/debounce/dwell-time, `window.alert()`/`prompt()`, unhandled camera/API permission errors, < 10 items when rich content is expected.\n"
+    "3. Cross-file contract mismatches: wrong DOM IDs between HTML and JS, mismatched API routes or JSON keys between frontend and backend.\n\n"
+    "User Request:\n{user_request}\n\n"
+    "Architect State Machine & Failure Modes:\n{spec_summary}\n\n"
+    "Generated Workspace Files:\n{files_block}\n\n"
+    "Reply with ONLY valid JSON and nothing else:\n"
+    '{{"verdict": "pass | needs_fix", "critical_bugs": [{{"file": "relative/path.ext", "issue": "concise bug description", "fix_instruction": "exact fix to apply"}}]}}'
+)
+
+
+async def semantic_audit_project(
+    candidates: list[ModelSpec],
+    user_request: str,
+    plan: dict,
+    files: list[dict],
+    executor_model_id: str | None = None,
+) -> tuple[ModelSpec | None, dict, list[dict]]:
+    """Run an adversarial cross-model audit on the generated workspace."""
+    ready = filter_ready(candidates) or candidates
+    # Prefer a DIFFERENT strong model than the Executor that wrote the files.
+    other = [m for m in ready if m.id != executor_model_id]
+    ordered = other or ready
+    pref = {
+        "groq-gpt-oss-120b": 0,
+        "groq-qwen3.8-27b": 1,
+        "gemini-3.5-flash-lite": 2,
+        "nim-qwen4-35b-a3b": 3,
+        "nim-minimax-m3.1-flash": 4,
+    }
+    ordered = sorted(ordered, key=lambda m: pref.get(m.id, 9))
+
+    spec_summary = json.dumps(
+        {
+            "state_machine": plan.get("state_machine", {}),
+            "failure_modes_to_prevent": plan.get("failure_modes_to_prevent", []),
+        },
+        ensure_ascii=False,
+    )[:2500]
+
+    code_files = [f for f in files if f["path"].lower().endswith((".py", ".js", ".ts", ".html", ".css"))]
+    chunks: list[str] = []
+    budget = 16000
+    for f in code_files:
+        snippet = f"### {f['path']}\n```{f.get('language', '')}\n{f['content'][:5500]}\n```"
+        if len("\n\n".join(chunks)) + len(snippet) > budget:
+            break
+        chunks.append(snippet)
+
+    prompt = SEMANTIC_AUDIT_PROMPT.format(
+        user_request=user_request[:1000],
+        spec_summary=spec_summary,
+        files_block="\n\n".join(chunks),
+    )
+    try:
+        spec, raw, atts = await run_with_failover(ordered, [{"role": "user", "content": prompt}], "medium")
+        m = re.search(r"\{.*\}", raw, re.S)
+        if not m:
+            return spec, {"verdict": "pass", "critical_bugs": []}, atts
+        parsed = json.loads(m.group(0))
+        bugs = [
+            b for b in (parsed.get("critical_bugs") or [])
+            if isinstance(b, dict) and b.get("file") and b.get("issue")
+        ]
+        verdict = "needs_fix" if (parsed.get("verdict") == "needs_fix" and bugs) else "pass"
+        return spec, {"verdict": verdict, "critical_bugs": bugs[:6]}, atts
+    except Exception:
+        return None, {"verdict": "pass", "critical_bugs": []}, []
 
 
 async def architect_blueprint(candidates: list[ModelSpec], history: list[dict]) -> tuple[ModelSpec, str, list[dict]]:

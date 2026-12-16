@@ -106,6 +106,70 @@ def verify_js_files(cid: str) -> list[dict]:
     return failures
 
 
+def verify_cross_file_contracts(cid: str) -> list[dict]:
+    """Fast deterministic check (<50ms): 0-byte stubs, HTML<->JS DOM IDs, local asset links, and API routes."""
+    files = list_files(cid)
+    if not files:
+        return []
+    by_path = {f["path"]: f["content"] for f in files}
+    html_files = [f for f in files if f["path"].lower().endswith((".html", ".htm"))]
+    js_files = [f for f in files if f["path"].lower().endswith((".js", ".mjs"))]
+    py_files = [f for f in files if f["path"].lower().endswith(".py")]
+    failures: list[dict] = []
+
+    # 1. Catch 0-byte files or tiny vendor .min.js/.min.css stubs
+    for f in files:
+        p = f["path"].lower()
+        if not f["content"].strip():
+            failures.append({"path": f["path"], "error": "File is empty (0 bytes)"})
+        elif (p.endswith(".min.js") or p.endswith(".min.css")) and len(f["content"].strip()) < 800:
+            failures.append({"path": f["path"], "error": "Vendor .min stub detected; use a CDN URL or native JS instead"})
+
+    # 2. Collect HTML DOM IDs and check local <script src> / <link href>
+    html_ids: set[str] = set()
+    for hf in html_files:
+        html_ids.update(re.findall(r'id=["\']([A-Za-z0-9_-]+)["\']', hf["content"]))
+        for asset in re.findall(r'(?:src|href)=["\']([^"\']+)["\']', hf["content"]):
+            if asset.startswith(("http://", "https://", "//", "data:", "#")):
+                continue
+            clean = asset.split("?", 1)[0].lstrip("/")
+            candidates = {clean, f"static/{clean}", clean.removeprefix("static/")}
+            if not any(c in by_path or any(p.endswith("/" + c) for p in by_path) for c in candidates):
+                failures.append({"path": hf["path"], "error": f"Referenced local asset `{asset}` does not exist in workspace"})
+
+    # 3. Check JS getElementById / querySelector('#id') against HTML IDs (skip React root-only shells)
+    is_spa_mount = len(html_ids) <= 2 and any(x in html_ids for x in ("root", "app"))
+    if html_files and html_ids and not is_spa_mount:
+        for jf in js_files:
+            if jf["path"].lower().endswith(".min.js"):
+                continue
+            referenced = set(re.findall(r"getElementById\(\s*['\"]([A-Za-z0-9_-]+)['\"]\s*\)", jf["content"]))
+            referenced.update(re.findall(r"querySelector\(\s*['\"]#([A-Za-z0-9_-]+)['\"]\s*\)", jf["content"]))
+            missing = sorted(i for i in referenced if i not in html_ids)
+            if missing:
+                failures.append({
+                    "path": jf["path"],
+                    "error": f"DOM IDs {missing} referenced in JS do not exist in HTML (available: {sorted(html_ids)[:18]})",
+                })
+
+    # 4. Check JS fetch('/api/...') against Python backend routes (when backend routes exist)
+    py_routes: set[str] = set()
+    for pf in py_files:
+        for r in re.findall(r'@(?:app|router)\.(?:get|post|put|delete|patch|route)\(\s*["\']([^"\']+)["\']', pf["content"]):
+            py_routes.add(r.split("<", 1)[0].rstrip("/") or "/")
+    if py_routes:
+        for jf in js_files:
+            for url in re.findall(r'fetch\(\s*["\'](/api/[^"\'?]+)', jf["content"]):
+                norm = url.rstrip("/")
+                if not any(norm == pr or norm.startswith(pr + "/") for pr in py_routes):
+                    failures.append({
+                        "path": jf["path"],
+                        "error": f"API endpoint `{url}` called in JS is not defined in backend routes ({sorted(py_routes)[:12]})",
+                    })
+
+    return failures
+
+
 def run_python_tests(cid: str) -> dict:
     """Run unittest (or pytest if available) on tests in the workspace."""
     root = workspace_dir(cid)

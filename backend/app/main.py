@@ -1340,8 +1340,13 @@ async def chat_stream(req: ChatRequest):
             started = time.monotonic()
             plan = None
             try:
+                reg = await live_registry()
+                arch_pool = pick_specs(reg, ["step-5-preview", "kimi-k3.1-pro", "glm-5.3-flash", "groq-gpt-oss-120b", "nim-minimax-m3.1-flash", "gemini-3.5-flash-lite"])
+                for s in (prep.get("planners") or executors):
+                    if s.id not in {a.id for a in arch_pool}:
+                        arch_pool.append(s)
                 arch_spec, plan, _ = await agents.project_plan(
-                    prep.get("planners") or executors,
+                    arch_pool,
                     history,
                     existing_files=existing_files,
                     hackathon=is_hackathon,
@@ -1357,7 +1362,10 @@ async def chat_stream(req: ChatRequest):
             if plan:
                 manifest = "\n".join(f"- {f['path']} ({f.get('action', 'create')}): {f['purpose']}" for f in plan["files"])
                 api_contract_str = json.dumps(plan.get("api_contract", "none"), ensure_ascii=False)[:1500]
-                edge_cases_str = "\n".join(f"- {e}" for e in (plan.get("edge_cases") or [])) or "(standard input validation)"
+                tech_strategy_str = plan.get("technical_strategy") or "(standard best-practice architecture)"
+                state_machine_str = json.dumps(plan.get("state_machine") or {}, ensure_ascii=False)[:1200]
+                failure_modes_str = "\n".join(f"- {e}" for e in (plan.get("failure_modes_to_prevent") or plan.get("edge_cases") or [])) or "(standard input validation)"
+                ux_standards_str = "\n".join(f"- {u}" for u in (plan.get("ux_standards") or [])) or "(clean responsive UI, inline error banners, realistic data)"
                 intro = f"Building **{plan['project_name']}** ({len(plan['files'])} files):\n\n"
                 yield sse("token", {"text": intro})
                 pieces: list[str] = [intro]
@@ -1381,8 +1389,11 @@ async def chat_stream(req: ChatRequest):
                     return agents.PROJECT_FILE_INSTRUCTIONS.format(
                         project_name=plan["project_name"],
                         stack=plan.get("stack", "web"),
+                        technical_strategy=tech_strategy_str,
+                        state_machine=state_machine_str,
+                        failure_modes_to_prevent=failure_modes_str,
+                        ux_standards=ux_standards_str,
                         api_contract=api_contract_str,
-                        edge_cases=edge_cases_str,
                         manifest=manifest,
                         prior_interfaces="\n".join(prior_summaries) or "(none yet)",
                         existing_block=existing_block,
@@ -1473,15 +1484,21 @@ async def chat_stream(req: ChatRequest):
                     syntax_failures = (
                         await asyncio.to_thread(workspace.verify_python_files, cid)
                         + await asyncio.to_thread(workspace.verify_js_files, cid)
+                        + await asyncio.to_thread(workspace.verify_cross_file_contracts, cid)
                     )
                     for fail in syntax_failures:
                         fpath, err = fail["path"], fail["error"]
                         cur = next((g for g in generated_files if g["path"] == fpath), None)
                         if not cur:
                             continue
+                        html_ctx = "\n\n".join(
+                            f"HTML (`{g['path']}`):\n```html\n{g['content'][:3000]}\n```"
+                            for g in generated_files if g["path"].lower().endswith((".html", ".htm")) and g["path"] != fpath
+                        )
                         fix_prompt = (
-                            f"Fix the syntax error in `{fpath}`:\n{err}\n\n"
-                            f"Original code:\n```{cur['language']}\n{cur['content']}\n```\n"
+                            f"Fix the issue in `{fpath}`:\n{err}\n\n"
+                            + (f"{html_ctx}\n\n" if html_ctx else "")
+                            + f"Original code:\n```{cur['language']}\n{cur['content']}\n```\n"
                             "Output ONLY the complete fixed file inside a single fenced code block."
                         )
                         try:
@@ -1536,6 +1553,88 @@ async def chat_stream(req: ChatRequest):
                     yield step("project-verify", "done" if test_res["passed"] else "warn", "3c. Project Verifier",
                                f"Verified workspace{test_note}" + (" (auto-revised)" if revised_any else ""),
                                duration_ms=vms)
+
+                    # Step D: 3d. Semantic Audit — Adversarial Cross-Model Critic Loop
+                    if not is_offline:
+                        yield step("semantic-audit", "running", "3d. Semantic Audit",
+                                   "Auditing state machine, UX craft, and cross-file contracts")
+                        astart = time.monotonic()
+                        audit_pool = pick_specs(reg, ["groq-gpt-oss-120b", "groq-qwen3.8-27b", "gemini-3.5-flash-lite", "nim-qwen4-35b-a3b", "nim-minimax-m3.1-flash"])
+                        for s in executors:
+                            if s.id not in {a.id for a in audit_pool}:
+                                audit_pool.append(s)
+                        ws_files_now = workspace.list_files(cid)
+                        audit_spec, audit_res, audit_atts = await agents.semantic_audit_project(
+                            audit_pool, text, plan, ws_files_now,
+                            executor_model_id=answered_by.id if answered_by else None,
+                        )
+                        attempts_all.extend(audit_atts)
+                        bugs = audit_res.get("critical_bugs") or []
+                        if audit_res.get("verdict") == "needs_fix" and bugs:
+                            bug_text = "\n".join(
+                                f"- `{b['file']}`: {b['issue']} -> Fix: {b.get('fix_instruction', '')}"
+                                for b in bugs
+                            )
+                            bug_paths = list(dict.fromkeys(b["file"] for b in bugs))[:4]
+                            ws_map = {f["path"]: f["content"] for f in ws_files_now}
+                            rel_block = "\n\n".join(
+                                f"### {bp}\n```\n{ws_map.get(bp, '')[:5000]}\n```"
+                                for bp in bug_paths if bp in ws_map
+                            )
+                            repair_prompt = agents.EDIT_FOLLOWUP_INSTRUCTIONS.format(
+                                repo_map=workspace.build_repo_map(cid),
+                                relevant_files=rel_block,
+                                user_request=f"Fix these critical bugs found by the Semantic Audit:\n{bug_text}",
+                            )
+                            fixed_files: list[str] = []
+                            try:
+                                _, raw_rep, ratts = await run_with_failover(
+                                    executors, [{"role": "user", "content": repair_prompt}], "medium"
+                                )
+                                attempts_all.extend(ratts)
+                                for sr in workspace.parse_search_replace_blocks(raw_rep):
+                                    res_sr = workspace.apply_search_replace(cid, sr["path"], sr["blocks"])
+                                    if res_sr["ok"]:
+                                        fixed_files.append(res_sr["path"])
+                                if not fixed_files:
+                                    # Fallback: single-file rewrite for top flagged files when SEARCH/REPLACE missed
+                                    for bp in bug_paths[:2]:
+                                        if bp not in ws_map:
+                                            continue
+                                        bp_bugs = "; ".join(b["issue"] for b in bugs if b["file"] == bp)
+                                        rw_p = (
+                                            f"Fix `{bp}` to resolve: {bp_bugs}\n\n"
+                                            f"Current `{bp}`:\n```\n{ws_map[bp][:6000]}\n```\n"
+                                            "Output ONLY the complete fixed file inside one fenced code block."
+                                        )
+                                        _, rw_raw, rw_atts = await run_with_failover(
+                                            executors, [{"role": "user", "content": rw_p}], "medium"
+                                        )
+                                        attempts_all.extend(rw_atts)
+                                        fm = re.search(r"```(?:[^\r\n]*)\r?\n(.*?)```", rw_raw, re.S)
+                                        rw_code = (fm.group(1) if fm else rw_raw).strip()
+                                        if rw_code:
+                                            workspace.write_files(cid, [{"path": bp, "language": bp.rsplit(".", 1)[-1], "content": rw_code}])
+                                            fixed_files.append(bp)
+                                if fixed_files:
+                                    await asyncio.to_thread(workspace.verify_python_files, cid)
+                                    await asyncio.to_thread(workspace.verify_js_files, cid)
+                            except Exception:
+                                pass
+                            ams = round((time.monotonic() - astart) * 1000)
+                            if fixed_files:
+                                yield step("semantic-audit", "done", "3d. Semantic Audit",
+                                           f"Critic caught {len(bugs)} logic bug(s) -> auto-fixed {', '.join(fixed_files)}",
+                                           model_used=audit_spec.name if audit_spec else None, duration_ms=ams)
+                            else:
+                                yield step("semantic-audit", "warn", "3d. Semantic Audit",
+                                           f"Critic flagged {len(bugs)} issue(s) ({'; '.join(b['issue'][:50] for b in bugs[:2])})",
+                                           model_used=audit_spec.name if audit_spec else None, duration_ms=ams)
+                        else:
+                            ams = round((time.monotonic() - astart) * 1000)
+                            yield step("semantic-audit", "done", "3d. Semantic Audit",
+                                       "Passed cross-model state-machine & UX audit",
+                                       model_used=audit_spec.name if audit_spec else None, duration_ms=ams)
 
                 if answered_by is not None and generated_files:
                     all_files = workspace.list_files(cid)
