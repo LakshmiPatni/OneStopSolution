@@ -278,6 +278,7 @@ export default function App() {
               attempts: data.attempts,
               chars: data.chars,
               sources: data.sources || [],
+              is_research: Boolean(data.is_research),
               project: data.project || acc.meta?.project,
             };
             patchLast((last) => ({ streaming: false, meta: { ...last.meta, ...acc.meta } }));

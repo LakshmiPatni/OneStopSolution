@@ -4,7 +4,7 @@ import remarkGfm from "remark-gfm";
 import { isImage } from "../files.js";
 import AgentActivity from "./AgentActivity.jsx";
 import ProjectArtifacts from "./ProjectArtifacts.jsx";
-import SourcePills from "./SourcePills.jsx";
+import SourcePills, { SourceStrip } from "./SourcePills.jsx";
 
 const CodeHighlight = lazy(() => import("./CodeHighlight.jsx"));
 
@@ -163,6 +163,16 @@ function MediaBlock({ media }) {
   );
 }
 
+function linkifyCitations(md, sources) {
+  if (!md || !sources?.length) return md;
+  // Replace inline [N] citations (not followed by '(') with markdown links to cite:N
+  return md.replace(/\[(\d+)\](?!\()/g, (full, numStr) => {
+    const n = Number(numStr);
+    if (n >= 1 && n <= sources.length) return `[${numStr}](cite:${numStr})`;
+    return full;
+  });
+}
+
 export default function Message({ message, index, busy, onCopy, onRegenerate, onEdit, onOpenCanvas }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
@@ -226,9 +236,14 @@ export default function Message({ message, index, busy, onCopy, onRegenerate, on
     );
   }
 
+  const sources = message.meta?.sources || [];
+  const isResearch = Boolean(message.meta?.is_research || sources[0]?.index != null);
+  const renderedMd = linkifyCitations(message.content, sources);
+
   return (
     <div className="group w-full">
       <AgentActivity steps={message.meta?.steps} meta={message.meta} streaming={message.streaming} />
+      {isResearch && <SourceStrip sources={sources} />}
       <MediaBlock media={message.meta?.media} />
       {message.content ? (
         <>
@@ -239,8 +254,41 @@ export default function Message({ message, index, busy, onCopy, onRegenerate, on
             onOpenCanvas={onOpenCanvas}
           />
           <div className="prose max-w-none text-[15px] leading-[1.65] prose-pre:p-0 prose-code:before:content-none prose-code:after:content-none">
-            <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ code: CodeBlock }}>
-              {message.content}
+            <ReactMarkdown
+              remarkPlugins={[remarkGfm]}
+              components={{
+                code: CodeBlock,
+                a({ href, children, ...props }) {
+                  if (href?.startsWith("cite:")) {
+                    const idx = Number(href.slice(5));
+                    const src = sources[idx - 1];
+                    if (src) {
+                      const url = src.url || src.href || "#";
+                      return (
+                        <sup className="mx-0.5">
+                          <a
+                            href={url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title={src.title || url}
+                            style={{ backgroundColor: "rgba(217, 119, 87, 0.16)", color: "var(--accent)" }}
+                            className="inline-flex h-4 min-w-[1rem] items-center justify-center rounded px-1 font-mono text-[10px] font-semibold no-underline hover:underline"
+                          >
+                            {idx}
+                          </a>
+                        </sup>
+                      );
+                    }
+                  }
+                  return (
+                    <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
+                      {children}
+                    </a>
+                  );
+                },
+              }}
+            >
+              {renderedMd}
             </ReactMarkdown>
           </div>
         </>

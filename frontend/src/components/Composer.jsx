@@ -246,6 +246,7 @@ export default function Composer({
                 title="Execution mode"
               >
                 <option value="auto">Auto</option>
+                <option value="research">🔬 Research</option>
                 <option value="multi">Multi-Agent</option>
                 <option value="hackathon">Hackathon</option>
                 <option value="council">Council</option>

@@ -19,7 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from app import agents, attachments, db, knowledge, media, mediator, runner, sandbox, workspace
+from app import agents, attachments, db, knowledge, media, mediator, research, runner, sandbox, workspace
 from app.attachments import AttachmentError, build_user_content
 from app.providers import (
     EFFORT_SETTINGS,
@@ -51,6 +51,7 @@ MAX_HISTORY = 20
 def _startup():
     db.init_db()
     knowledge.init_tables()
+    research.init_cache()
 
 
 @app.on_event("shutdown")
@@ -101,7 +102,7 @@ class ChatRequest(BaseModel):
     attachments: list[Attachment] = Field(default_factory=list)
     has_attachment: bool = False  # hint for the Mediator; set automatically when attachments are present
     keep_messages: int | None = None  # edit / regenerate: keep the first N stored messages, then continue
-    agent_mode: Literal["auto", "single", "multi", "offline", "project", "council", "hackathon"] = "auto"
+    agent_mode: Literal["auto", "single", "multi", "offline", "project", "council", "hackathon", "research"] = "auto"
     web_mode: Literal["auto", "always", "off"] = "auto"  # live web search: detect, always, or never
     knowledge_pack_ids: list[str] = Field(default_factory=list)
     persona_id: str | None = None
@@ -218,10 +219,10 @@ async def prepare(req: ChatRequest) -> dict:
         if req.agent_mode == "offline":
             planners = [s for s in planners if s.provider == "ollama"]
         guess = mediator.classify(text)
-        wants_project = not generation and not has_image and (
+        wants_project = not generation and not has_image and req.agent_mode != "research" and (
             req.agent_mode in ("project", "hackathon") or (req.agent_mode == "auto" and is_project_request(text))
         )
-        wants_plan = req.agent_mode not in ("offline", "council", "hackathon") and not wants_project and (
+        wants_plan = req.agent_mode not in ("offline", "council", "hackathon", "research") and not wants_project and (
             req.agent_mode == "multi" or (
                 req.agent_mode == "auto" and guess in ("code", "reasoning") and mediator.estimate_effort(text, guess) == "high"
             )
@@ -248,7 +249,7 @@ async def prepare(req: ChatRequest) -> dict:
 
     stored_text = text + (f"\n{attached['note']}" if attached["note"] else "")
     has_existing_ws = bool(req.conversation_id and workspace.list_files(req.conversation_id))
-    wants_project = bool(not req.model and not generation and not has_image and (
+    wants_project = bool(not req.model and not generation and not has_image and req.agent_mode != "research" and (
         req.agent_mode in ("project", "hackathon") or (
             req.agent_mode == "auto" and (
                 decision.strategy == "project_builder"
@@ -817,6 +818,73 @@ async def chat_stream(req: ChatRequest):
                 )
             else:
                 yield step("knowledge", "warn", "2a. Knowledge Pack (FTS5)", "No matching chunks found in selected packs")
+
+        # ---- 1c. Deep Research Mode (agent_mode == "research")
+        if req.agent_mode == "research":
+            if is_offline:
+                notice = "Deep Research is unavailable offline — switch to an offline Knowledge Pack (`@pack` in Library) or disable Offline mode."
+                yield step("research-offline", "warn", "2. Deep Research", notice)
+                yield sse("token", {"text": notice})
+                total = round((time.monotonic() - t0) * 1000)
+                first_spec = decision.ranked[0]
+                info = route_info(decision, first_spec, cid)
+                db.add_message(cid, "assistant", notice, {**info, "latency_ms": total, "ttft_ms": total, "steps": list(steps), "sources": [], "is_research": True})
+                yield sse("done", {"conversation_id": cid, "model_id": first_spec.id, "latency_ms": total, "ttft_ms": total, "attempts": [], "chars": len(notice), "sources": [], "is_research": True})
+                return
+
+            reg = await live_registry()
+            all_atts: list[dict] = []
+            yield step("research-plan", "running", "2a. Query Decomposition", "Breaking question into focused search queries")
+            rstart = time.monotonic()
+            dspec, queries, datts = await research.decompose_queries(reg, text)
+            all_atts.extend(datts)
+            yield step("research-plan", "done", "2a. Query Decomposition",
+                       " · ".join(queries), model_used=dspec.name if dspec else None,
+                       duration_ms=round((time.monotonic() - rstart) * 1000))
+
+            yield step("research-fetch", "running", "2b. Parallel Search & Fetch", f"Searching {len(queries)} queries and reading top sources")
+            fstart = time.monotonic()
+            r_sources = await research.parallel_search_and_fetch(queries, max_sources=6)
+            if not r_sources:
+                notice = "No live web sources could be reached (you may be offline) — try selecting an offline Knowledge Pack (`@pack` in Library)."
+                yield step("research-fetch", "warn", "2b. Parallel Search & Fetch", notice, duration_ms=round((time.monotonic() - fstart) * 1000))
+                yield sse("token", {"text": notice})
+                total = round((time.monotonic() - t0) * 1000)
+                first_spec = decision.ranked[0]
+                info = route_info(decision, first_spec, cid)
+                db.add_message(cid, "assistant", notice, {**info, "latency_ms": total, "ttft_ms": total, "steps": list(steps), "sources": [], "is_research": True})
+                yield sse("done", {"conversation_id": cid, "model_id": first_spec.id, "latency_ms": total, "ttft_ms": total, "attempts": all_atts, "chars": len(notice), "sources": [], "is_research": True})
+                return
+
+            cached_cnt = sum(1 for s in r_sources if s.get("cached"))
+            yield step("research-fetch", "done", "2b. Parallel Search & Fetch",
+                       f"Fetched {len(r_sources)} sources ({cached_cnt} cached)",
+                       duration_ms=round((time.monotonic() - fstart) * 1000))
+
+            yield step("research-synth", "running", "2c. Cited Synthesis", "Synthesizing cited research report")
+            sstart = time.monotonic()
+            sspec, report, satts = await research.synthesize_research(reg, text, r_sources)
+            all_atts.extend(satts)
+            yield step("research-synth", "done", "2c. Cited Synthesis",
+                       f"Synthesized {len(report)} chars with inline citations",
+                       model_used=sspec.name, duration_ms=round((time.monotonic() - sstart) * 1000))
+
+            ttft_ms = round((time.monotonic() - t0) * 1000)
+            yield sse("route", {**route_info(decision, sspec, cid), "failover_attempts": all_atts})
+            yield sse("token", {"text": report})
+            total = round((time.monotonic() - t0) * 1000)
+            sources_out = [{"index": s["index"], "title": s["title"], "url": s["url"], "href": s["url"]} for s in r_sources]
+            info = route_info(decision, sspec, cid)
+            db.add_message(cid, "assistant", report, {
+                **info, "attempts": all_atts, "latency_ms": total, "ttft_ms": ttft_ms,
+                "steps": list(steps), "sources": sources_out, "is_research": True,
+            })
+            yield sse("done", {
+                "conversation_id": cid, "model_id": sspec.id, "latency_ms": total,
+                "ttft_ms": ttft_ms, "attempts": all_atts, "chars": len(report),
+                "sources": sources_out, "is_research": True,
+            })
+            return
 
         # ---- 2a. ReAct Agentic Tool Loop (strategy == "tool_loop")
         if (
