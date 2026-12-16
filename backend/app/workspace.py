@@ -1,9 +1,12 @@
-"""Persistent per-chat project workspace on disk, with path sanitization, repo map, diff editing, and verification runners."""
+"""Persistent per-chat project workspace on disk, with path sanitization, repo map, diff editing, snapshots, and verification runners."""
 import ast
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from app.config import BACKEND_DIR
@@ -51,7 +54,7 @@ def list_files(cid: str) -> list[dict]:
         if not p.is_file():
             continue
         rel = p.relative_to(root).as_posix()
-        if any(part in ("__pycache__", ".pytest_cache", "node_modules", ".git") for part in p.parts):
+        if any(part in ("__pycache__", ".pytest_cache", "node_modules", ".git", ".snapshots") for part in p.parts):
             continue
         ext = p.suffix.lstrip(".").lower() or "text"
         out.append({"path": rel, "language": ext, "content": p.read_text(encoding="utf-8", errors="replace")})
@@ -163,7 +166,7 @@ def build_repo_map(cid_or_dir: str | Path, max_chars: int = 4000) -> str:
 
     rows: list[str] = []
     for p in sorted(root.rglob("*")):
-        if not p.is_file() or any(part in ("__pycache__", ".pytest_cache", "node_modules", ".git") for part in p.parts):
+        if not p.is_file() or any(part in ("__pycache__", ".pytest_cache", "node_modules", ".git", ".snapshots") for part in p.parts):
             continue
         rel = p.relative_to(root).as_posix()
         text = p.read_text(encoding="utf-8", errors="replace")
@@ -242,3 +245,103 @@ def apply_search_replace(ws_dir: Path | str, path: str, blocks: list[tuple[str, 
 
     target.write_text(content, encoding="utf-8")
     return {"ok": True, "path": rel, "applied": len(blocks), "content": content}
+
+
+# ---------------------------------------------------------------- auto-snapshots & rollback
+
+MAX_SNAPSHOTS = 10
+
+
+def create_snapshot(cid: str, changed_count: int = 0) -> str | None:
+    """Copy current workspace files into .snapshots/turn_{n}, keeping the last 10."""
+    files = list_files(cid)
+    if not files:
+        return None
+    root = workspace_dir(cid)
+    snap_root = root / ".snapshots"
+    snap_root.mkdir(parents=True, exist_ok=True)
+
+    existing_nums = []
+    for d in snap_root.iterdir():
+        if d.is_dir() and d.name.startswith("turn_"):
+            try:
+                existing_nums.append(int(d.name.split("_", 1)[1]))
+            except ValueError:
+                pass
+    next_num = (max(existing_nums) + 1) if existing_nums else 1
+    snap_id = f"turn_{next_num}"
+    dest = snap_root / snap_id
+    dest.mkdir(parents=True, exist_ok=True)
+
+    for f in files:
+        target = dest / f["path"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f["content"], encoding="utf-8")
+
+    meta = {
+        "id": snap_id,
+        "created_at": time.time(),
+        "files_count": len(files),
+        "changed_count": changed_count,
+    }
+    (dest / ".meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    # Prune oldest beyond MAX_SNAPSHOTS
+    all_snaps = sorted(
+        [d for d in snap_root.iterdir() if d.is_dir() and d.name.startswith("turn_")],
+        key=lambda d: int(d.name.split("_", 1)[1]) if d.name.split("_", 1)[1].isdigit() else 0,
+    )
+    for old in all_snaps[:-MAX_SNAPSHOTS]:
+        shutil.rmtree(old, ignore_errors=True)
+    return snap_id
+
+
+def list_snapshots(cid: str) -> list[dict]:
+    """List available snapshots newest-first."""
+    snap_root = workspace_dir(cid) / ".snapshots"
+    if not snap_root.exists():
+        return []
+    out: list[dict] = []
+    for d in snap_root.iterdir():
+        if not d.is_dir() or not d.name.startswith("turn_"):
+            continue
+        meta_file = d / ".meta.json"
+        if meta_file.exists():
+            try:
+                out.append(json.loads(meta_file.read_text(encoding="utf-8")))
+                continue
+            except Exception:
+                pass
+        out.append({"id": d.name, "created_at": d.stat().st_mtime, "files_count": 0, "changed_count": 0})
+    out.sort(key=lambda x: int(x["id"].split("_", 1)[1]) if x["id"].split("_", 1)[1].isdigit() else 0, reverse=True)
+    return out
+
+
+def revert_snapshot(cid: str, snapshot_id: str) -> list[dict]:
+    """Restore workspace files from .snapshots/{snapshot_id} and return restored files."""
+    if not re.match(r"^turn_\d+$", snapshot_id or ""):
+        raise ValueError(f"Invalid snapshot id: {snapshot_id}")
+    root = workspace_dir(cid)
+    snap_dir = root / ".snapshots" / snapshot_id
+    if not snap_dir.exists() or not snap_dir.is_dir():
+        raise FileNotFoundError(f"Snapshot not found: {snapshot_id}")
+
+    # Remove current workspace files (preserve .snapshots)
+    for item in list(root.iterdir()):
+        if item.name == ".snapshots":
+            continue
+        if item.is_dir():
+            shutil.rmtree(item, ignore_errors=True)
+        else:
+            item.unlink(missing_ok=True)
+
+    # Restore files from snapshot
+    for p in snap_dir.rglob("*"):
+        if not p.is_file() or p.name == ".meta.json":
+            continue
+        rel = p.relative_to(snap_dir)
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, target)
+
+    return list_files(cid)

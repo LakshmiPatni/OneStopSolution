@@ -24,6 +24,11 @@ export const api = {
   conversations: (q = "") => request(`/chats?q=${encodeURIComponent(q)}`),
   conversation: (id) => request(`/chats/${id}`),
   workspace: (id) => request(`/chats/${id}/workspace`),
+  snapshots: (id) => request(`/chats/${id}/snapshots`),
+  revertSnapshot: (id, sid) => request(`/chats/${id}/snapshots/${sid}/revert`, { method: "POST" }),
+  runWorkspace: (id) => request(`/chats/${id}/run`, { method: "POST" }),
+  stopWorkspace: (id) => request(`/chats/${id}/stop`, { method: "POST" }),
+  runLogs: (id) => request(`/chats/${id}/run/logs`),
   rename: (id, title) => request(`/chats/${id}`, { method: "PATCH", body: { title } }),
   remove: (id) => request(`/chats/${id}`, { method: "DELETE" }),
 };

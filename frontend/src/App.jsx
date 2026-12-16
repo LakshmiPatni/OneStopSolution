@@ -448,7 +448,13 @@ export default function App() {
         )}
       </div>
 
-      <CanvasPanel project={activeProject} onClose={() => setActiveProject(null)} />
+      <CanvasPanel
+        project={activeProject}
+        conversationId={activeId}
+        onUpdateProject={setActiveProject}
+        onFixError={(prompt) => sendText(prompt)}
+        onClose={() => setActiveProject(null)}
+      />
 
       {dragging && (
         <div

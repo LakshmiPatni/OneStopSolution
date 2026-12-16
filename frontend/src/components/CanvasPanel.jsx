@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
-import { exportZip } from "../api.js";
+import { api, exportZip } from "../api.js";
 import { buildPreviewHtml } from "./ProjectArtifacts.jsx";
 
 const CodeHighlight = lazy(() => import("./CodeHighlight.jsx"));
@@ -15,7 +15,6 @@ function computeLineDiff(before = "", after = "") {
   const b = after.split(/\r?\n/);
   const m = a.length;
   const n = b.length;
-  // Standard LCS DP for clean line-by-line diff
   const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
   for (let i = m - 1; i >= 0; i -= 1) {
     for (let j = n - 1; j >= 0; j -= 1) {
@@ -43,7 +42,7 @@ function computeLineDiff(before = "", after = "") {
   return out;
 }
 
-export default function CanvasPanel({ project, onClose }) {
+export default function CanvasPanel({ project, conversationId, onUpdateProject, onFixError, onClose }) {
   const [files, setFiles] = useState(project?.files || []);
   const changedFiles = project?.changed_files || [];
   const projectName = project?.project_name || "project";
@@ -62,6 +61,13 @@ export default function CanvasPanel({ project, onClose }) {
   const [downloading, setDownloading] = useState(false);
   const [downloadErr, setDownloadErr] = useState("");
 
+  // Runner & snapshots state
+  const [runState, setRunState] = useState(null);
+  const [runBusy, setRunBusy] = useState(false);
+  const [consoleOpen, setConsoleOpen] = useState(false);
+  const [snapshots, setSnapshots] = useState([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+
   useEffect(() => {
     const nextFiles = project?.files || [];
     const nextChanged = project?.changed_files || [];
@@ -74,9 +80,24 @@ export default function CanvasPanel({ project, onClose }) {
     setEditingCode(false);
   }, [project]);
 
+  useEffect(() => {
+    if (!conversationId || !project) return;
+    api.snapshots(conversationId).then((d) => setSnapshots(d.snapshots || [])).catch(() => {});
+  }, [conversationId, project]);
+
+  useEffect(() => {
+    if (!conversationId || !runState?.running) return undefined;
+    const t = setInterval(() => {
+      api.runLogs(conversationId).then((st) => setRunState(st)).catch(() => {});
+    }, 1500);
+    return () => clearInterval(t);
+  }, [conversationId, runState?.running]);
+
   if (!project || files.length === 0) return null;
 
   const activeFile = files.find((f) => f.path === selectedPath) || files[0];
+  const hasRunnable = Boolean(conversationId && files.some((f) => /\.(py|html?)$/i.test(f.path)));
+  const isLiveRunning = Boolean(runState?.running && runState?.cid === conversationId);
 
   function updateActiveContent(nextContent) {
     setFiles((prev) => prev.map((f) => (f.path === activeFile.path ? { ...f, content: nextContent } : f)));
@@ -100,6 +121,48 @@ export default function CanvasPanel({ project, onClose }) {
     }
   }
 
+  async function toggleRun() {
+    if (!conversationId) return;
+    setRunBusy(true);
+    setDownloadErr("");
+    try {
+      if (isLiveRunning) {
+        const st = await api.stopWorkspace(conversationId);
+        setRunState(st);
+      } else {
+        const st = await api.runWorkspace(conversationId);
+        setRunState(st);
+        setConsoleOpen(true);
+        if (st.running) setTab("preview");
+      }
+    } catch (e) {
+      setDownloadErr(e.message || "Runner failed");
+    } finally {
+      setRunBusy(false);
+    }
+  }
+
+  async function handleRevert(snapId) {
+    if (!conversationId) return;
+    setHistoryOpen(false);
+    try {
+      const res = await api.revertSnapshot(conversationId, snapId);
+      setFiles(res.files || []);
+      onUpdateProject?.({ ...project, files: res.files || [], changed_files: [] });
+      const s = await api.snapshots(conversationId);
+      setSnapshots(s.snapshots || []);
+    } catch (e) {
+      setDownloadErr(e.message || "Revert failed");
+    }
+  }
+
+  function handleFixError() {
+    const tail = (runState?.logs || []).slice(-30).join("\n");
+    onFixError?.(`The live app crashed with this error/traceback. Fix it using SEARCH/REPLACE:\n\n\`\`\`\n${tail}\n\`\`\``);
+  }
+
+  const showPreview = (previewHtml || isLiveRunning) && tab === "preview";
+
   return (
     <aside
       style={{ backgroundColor: "var(--bg-app)", borderColor: "var(--border-subtle)" }}
@@ -118,15 +181,26 @@ export default function CanvasPanel({ project, onClose }) {
               ✓ Verified
             </span>
           )}
+          {isLiveRunning && (
+            <a
+              href={runState.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-400 hover:underline"
+              title="Open live app in new tab"
+            >
+              ● Live :8100 ↗
+            </a>
+          )}
         </div>
 
-        <div className="flex items-center gap-1.5">
-          {(previewHtml || changedFiles.length > 0) && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(previewHtml || isLiveRunning || changedFiles.length > 0) && (
             <div
               style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-app)" }}
               className="flex rounded-lg border p-0.5 text-xs"
             >
-              {previewHtml && (
+              {(previewHtml || isLiveRunning) && (
                 <button
                   onClick={() => setTab("preview")}
                   style={{
@@ -162,6 +236,51 @@ export default function CanvasPanel({ project, onClose }) {
               )}
             </div>
           )}
+
+          {hasRunnable && (
+            <button
+              onClick={toggleRun}
+              disabled={runBusy}
+              style={{
+                borderColor: isLiveRunning ? "rgba(239, 68, 68, 0.5)" : "var(--border-subtle)",
+                color: isLiveRunning ? "#f87171" : "var(--text-primary)",
+              }}
+              className="rounded-lg border px-2.5 py-1 text-xs font-medium transition hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            >
+              {runBusy ? "…" : isLiveRunning ? "■ Stop" : "▶ Run Live"}
+            </button>
+          )}
+
+          {snapshots.length > 0 && (
+            <div className="relative">
+              <button
+                onClick={() => setHistoryOpen((v) => !v)}
+                style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
+                className="rounded-lg border px-2.5 py-1 text-xs transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                title="Turn snapshots & revert"
+              >
+                ↺ History
+              </button>
+              {historyOpen && (
+                <div
+                  style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-subtle)", color: "var(--text-primary)" }}
+                  className="absolute right-0 top-full z-30 mt-1 w-52 overflow-hidden rounded-xl border py-1 shadow-xl"
+                >
+                  {snapshots.map((s) => (
+                    <button
+                      key={s.id}
+                      onClick={() => handleRevert(s.id)}
+                      className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)]"
+                    >
+                      <span className="font-mono">{s.id}</span>
+                      <span style={{ color: "var(--text-muted)" }}>Revert ({s.files_count}f)</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <button
             onClick={copyFile}
             style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
@@ -231,13 +350,21 @@ export default function CanvasPanel({ project, onClose }) {
             );
           })}
         </div>
-      ) : tab === "preview" && previewHtml ? (
-        <iframe
-          sandbox="allow-scripts"
-          srcDoc={previewHtml}
-          title="Artifacts Live Preview"
-          className="w-full flex-1 bg-white"
-        />
+      ) : showPreview ? (
+        isLiveRunning ? (
+          <iframe
+            src={runState.url}
+            title="Live App Preview"
+            className="w-full flex-1 bg-white"
+          />
+        ) : (
+          <iframe
+            sandbox="allow-scripts"
+            srcDoc={previewHtml}
+            title="Artifacts Live Preview"
+            className="w-full flex-1 bg-white"
+          />
+        )
       ) : (
         <div className="flex min-h-0 flex-1 flex-col">
           <div
@@ -292,6 +419,40 @@ export default function CanvasPanel({ project, onClose }) {
               </Suspense>
             )}
           </div>
+        </div>
+      )}
+
+      {runState && (
+        <div style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-sidebar)" }} className="border-t">
+          <div className="flex items-center justify-between px-3 py-1.5 text-xs">
+            <button
+              onClick={() => setConsoleOpen((v) => !v)}
+              style={{ color: "var(--text-muted)" }}
+              className="flex items-center gap-2 hover:text-[var(--text-primary)]"
+            >
+              <span>{consoleOpen ? "▾" : "▸"} Console</span>
+              <span className={runState.has_error ? "text-red-400" : isLiveRunning ? "text-emerald-400" : ""}>
+                ({runState.status})
+              </span>
+            </button>
+            {runState.has_error && onFixError && (
+              <button
+                onClick={handleFixError}
+                style={{ backgroundColor: "var(--accent)" }}
+                className="rounded-md px-2.5 py-0.5 text-[11px] font-medium text-white hover:opacity-90"
+              >
+                Fix this error
+              </button>
+            )}
+          </div>
+          {consoleOpen && (
+            <pre
+              style={{ backgroundColor: "var(--code-bg)", color: "var(--text-muted)", borderColor: "var(--border-subtle)" }}
+              className="max-h-36 overflow-auto border-t p-2.5 font-mono text-[11px]"
+            >
+              {(runState.logs || []).length ? runState.logs.join("\n") : "(no output yet)"}
+            </pre>
+          )}
         </div>
       )}
     </aside>

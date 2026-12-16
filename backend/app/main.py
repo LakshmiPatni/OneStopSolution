@@ -19,7 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from app import agents, attachments, db, media, mediator, sandbox, workspace
+from app import agents, attachments, db, media, mediator, runner, sandbox, workspace
 from app.attachments import AttachmentError, build_user_content
 from app.providers import (
     EFFORT_SETTINGS,
@@ -50,6 +50,11 @@ MAX_HISTORY = 20
 @app.on_event("startup")
 def _startup():
     db.init_db()
+
+
+@app.on_event("shutdown")
+def _shutdown():
+    runner.stop_app()
 
 
 _tags_cache: dict = {"at": float("-inf"), "tags": []}
@@ -501,6 +506,51 @@ def get_chat_workspace(cid: str):
     return {"files": workspace.list_files(cid)}
 
 
+@app.get("/api/conversations/{cid}/snapshots")
+@app.get("/api/chats/{cid}/snapshots")
+def list_chat_snapshots(cid: str):
+    if not db.conversation_exists(cid):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return {"snapshots": workspace.list_snapshots(cid)}
+
+
+@app.post("/api/conversations/{cid}/snapshots/{snapshot_id}/revert")
+@app.post("/api/chats/{cid}/snapshots/{snapshot_id}/revert")
+def revert_chat_snapshot(cid: str, snapshot_id: str):
+    if not db.conversation_exists(cid):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    try:
+        files = workspace.revert_snapshot(cid, snapshot_id)
+        return {"ok": True, "snapshot_id": snapshot_id, "files": files}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/conversations/{cid}/run")
+@app.post("/api/chats/{cid}/run")
+def run_chat_workspace(cid: str):
+    if not db.conversation_exists(cid):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    try:
+        return runner.start_app(cid)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/conversations/{cid}/stop")
+@app.post("/api/chats/{cid}/stop")
+def stop_chat_workspace(cid: str):
+    return runner.stop_app()
+
+
+@app.get("/api/conversations/{cid}/run/logs")
+@app.get("/api/chats/{cid}/run/logs")
+def chat_workspace_logs(cid: str):
+    return runner.get_status()
+
+
 @app.patch("/api/conversations/{cid}")
 @app.patch("/api/chats/{cid}")
 def rename_conversation(cid: str, body: RenameRequest):
@@ -866,6 +916,8 @@ async def chat_stream(req: ChatRequest):
 
             existing_files = workspace.list_files(cid)
             existing_map = {f["path"]: f["content"] for f in existing_files}
+            if existing_files:
+                workspace.create_snapshot(cid)
             is_hackathon = prep.get("is_hackathon", False)
             wants_rebuild = bool(re.search(r"\b(from scratch|rebuild|start over|new project)\b", text, re.I))
 
