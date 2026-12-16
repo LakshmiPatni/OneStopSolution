@@ -4,6 +4,7 @@ import { toAttachments } from "./files.js";
 import CanvasPanel from "./components/CanvasPanel.jsx";
 import Composer from "./components/Composer.jsx";
 import HealthDrawer from "./components/HealthDrawer.jsx";
+import LibraryDrawer from "./components/LibraryDrawer.jsx";
 import Message from "./components/Message.jsx";
 import Sidebar from "./components/Sidebar.jsx";
 import Toast from "./components/Toast.jsx";
@@ -36,6 +37,11 @@ export default function App() {
   const [dragging, setDragging] = useState(false);
   const [toast, setToast] = useState("");
   const [activeProject, setActiveProject] = useState(null);
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [personas, setPersonas] = useState([]);
+  const [knowledgePacks, setKnowledgePacks] = useState([]);
+  const [selectedPersona, setSelectedPersona] = useState(null);
+  const [selectedPacks, setSelectedPacks] = useState([]);
   const abortRef = useRef(null);
   const bottomRef = useRef(null);
   const dragDepth = useRef(0);
@@ -59,7 +65,9 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    api.models().then(setModels).catch(() => setError("Backend is not reachable on port 8000."));
+    api.models().then(setModels).catch(() => setError("Backend is not reachable."));
+    api.personas().then(setPersonas).catch(() => {});
+    api.knowledgePacks().then(setKnowledgePacks).catch(() => {});
     loadHealth();
     loadSidebar("");
   }, [loadHealth, loadSidebar]);
@@ -230,6 +238,8 @@ export default function App() {
       keep_messages: keep,
       agent_mode: agentMode,
       web_mode: webMode,
+      persona_id: selectedPersona?.id || null,
+      knowledge_pack_ids: selectedPacks.map((p) => p.id),
     };
 
     try {
@@ -361,6 +371,13 @@ export default function App() {
     onModelChoice: setModelChoice,
     streaming,
     disabled: models.length === 0,
+    personas,
+    knowledgePacks,
+    selectedPersona,
+    onSelectPersona: setSelectedPersona,
+    selectedPacks,
+    onTogglePack: (pk) =>
+      setSelectedPacks((prev) => (prev.some((x) => x.id === pk.id) ? prev.filter((x) => x.id !== pk.id) : [...prev, pk])),
   };
 
   return (
@@ -380,6 +397,7 @@ export default function App() {
         onClose={() => setSidebarOpen(false)}
         availableModels={available}
         onOpenHealth={() => setDrawerOpen(true)}
+        onOpenLibrary={() => setLibraryOpen(true)}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -469,6 +487,11 @@ export default function App() {
 
       <Toast message={toast} />
       <HealthDrawer open={drawerOpen} onClose={() => { setDrawerOpen(false); loadHealth(); }} />
+      <LibraryDrawer
+        open={libraryOpen}
+        onClose={() => setLibraryOpen(false)}
+        onChanged={(pk, ps) => { setKnowledgePacks(pk); setPersonas(ps); }}
+      />
     </div>
   );
 }

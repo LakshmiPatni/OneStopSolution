@@ -19,7 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from app import agents, attachments, db, media, mediator, runner, sandbox, workspace
+from app import agents, attachments, db, knowledge, media, mediator, runner, sandbox, workspace
 from app.attachments import AttachmentError, build_user_content
 from app.providers import (
     EFFORT_SETTINGS,
@@ -50,6 +50,7 @@ MAX_HISTORY = 20
 @app.on_event("startup")
 def _startup():
     db.init_db()
+    knowledge.init_tables()
 
 
 @app.on_event("shutdown")
@@ -102,6 +103,20 @@ class ChatRequest(BaseModel):
     keep_messages: int | None = None  # edit / regenerate: keep the first N stored messages, then continue
     agent_mode: Literal["auto", "single", "multi", "offline", "project", "council", "hackathon"] = "auto"
     web_mode: Literal["auto", "always", "off"] = "auto"  # live web search: detect, always, or never
+    knowledge_pack_ids: list[str] = Field(default_factory=list)
+    persona_id: str | None = None
+
+
+class KnowledgePackCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(default="", max_length=300)
+
+
+class PersonaCreate(BaseModel):
+    handle: str = Field(min_length=2, max_length=40)
+    name: str = Field(min_length=1, max_length=60)
+    system_prompt: str = Field(min_length=1, max_length=2000)
+    preferred_mode: str = "auto"
 
 
 class ChatResponse(BaseModel):
@@ -551,6 +566,55 @@ def chat_workspace_logs(cid: str):
     return runner.get_status()
 
 
+# ---------------------------------------------------------------- Knowledge Packs & Personas
+
+@app.get("/api/knowledge")
+def list_knowledge_packs():
+    return knowledge.list_packs()
+
+
+@app.post("/api/knowledge")
+def create_knowledge_pack(body: KnowledgePackCreate):
+    return knowledge.create_pack(body.name, body.description)
+
+
+@app.delete("/api/knowledge/{pack_id}")
+def delete_knowledge_pack(pack_id: str):
+    if not knowledge.delete_pack(pack_id):
+        raise HTTPException(status_code=404, detail="Knowledge pack not found")
+    return {"ok": True}
+
+
+@app.post("/api/knowledge/{pack_id}/upload")
+async def upload_knowledge_doc(pack_id: str, file: UploadFile = File(...)):
+    if not knowledge.pack_exists(pack_id):
+        raise HTTPException(status_code=404, detail="Knowledge pack not found")
+    raw = await file.read()
+    if len(raw) > attachments.MAX_BYTES:
+        raise HTTPException(status_code=400, detail="File exceeds 10 MB limit")
+    return knowledge.add_document(pack_id, file.filename or "document.txt", raw, file.content_type or "")
+
+
+@app.get("/api/personas")
+def list_personas():
+    return knowledge.list_personas()
+
+
+@app.post("/api/personas")
+def create_persona(body: PersonaCreate):
+    try:
+        return knowledge.create_persona(body.handle, body.name, body.system_prompt, body.preferred_mode)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/personas/{persona_id}")
+def delete_persona(persona_id: str):
+    if not knowledge.delete_persona(persona_id):
+        raise HTTPException(status_code=404, detail="Custom persona not found (built-in personas cannot be deleted)")
+    return {"ok": True}
+
+
 @app.patch("/api/conversations/{cid}")
 @app.patch("/api/chats/{cid}")
 def rename_conversation(cid: str, body: RenameRequest):
@@ -728,6 +792,32 @@ async def chat_stream(req: ChatRequest):
 
         is_offline = (req.agent_mode == "offline") or (decision.source == "rules" and "offline" in decision.reason.lower())
 
+        # ---- 1b. Persona & Offline Knowledge Pack (SQLite FTS5) injection
+        active_persona = knowledge.get_persona(req.persona_id) if req.persona_id else None
+        if active_persona:
+            yield step("persona", "done", f"2a. Persona {active_persona['handle']}", active_persona["name"])
+            history = agents.append_to_last_user(
+                history,
+                f"\n\n[ACTIVE PERSONA ({active_persona['handle']}) — FOLLOW STRICTLY: {active_persona['system_prompt']}]",
+            )
+
+        if req.knowledge_pack_ids:
+            kchunks = knowledge.search_knowledge(req.knowledge_pack_ids, text, top_k=5)
+            if kchunks:
+                src_list = ", ".join(dict.fromkeys(f"{kc['doc_name']} ({kc['page_or_section']})" for kc in kchunks))
+                yield step("knowledge", "done", "2a. Knowledge Pack (FTS5)",
+                           f"Retrieved {len(kchunks)} chunks: {src_list[:140]}")
+                kblock = "\n\n".join(
+                    f"[Source: {kc['doc_name']}, {kc['page_or_section']}]\n{kc['content']}"
+                    for kc in kchunks
+                )
+                history = agents.append_to_last_user(
+                    history,
+                    "\n\n[Offline Knowledge Pack Context — cite sources as [Source: filename, p.X] when answering]\n" + kblock,
+                )
+            else:
+                yield step("knowledge", "warn", "2a. Knowledge Pack (FTS5)", "No matching chunks found in selected packs")
+
         # ---- 2a. ReAct Agentic Tool Loop (strategy == "tool_loop")
         if (
             not is_offline
@@ -858,7 +948,7 @@ async def chat_stream(req: ChatRequest):
             req.agent_mode == "auto"
             and (decision.strategy in ("council", "multi_agent") or decision.category == "code" or (decision.effort == "high" and decision.category == "reasoning"))
         ))
-        if decision.category == "code" and not isinstance(history[-1]["content"], list):
+        if decision.category == "code" and not isinstance(history[-1]["content"], list) and (not active_persona or active_persona["handle"] != "@dsa-tutor"):
             history = agents.append_to_last_user(history, agents.CODE_NOTE)
         if prep.get("has_pdf") and not prep.get("wants_project") and not isinstance(history[-1]["content"], list):
             history = agents.append_to_last_user(history, agents.PDF_ANALYSIS_NOTE)

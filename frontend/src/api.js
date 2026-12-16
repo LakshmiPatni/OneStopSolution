@@ -29,6 +29,20 @@ export const api = {
   runWorkspace: (id) => request(`/chats/${id}/run`, { method: "POST" }),
   stopWorkspace: (id) => request(`/chats/${id}/stop`, { method: "POST" }),
   runLogs: (id) => request(`/chats/${id}/run/logs`),
+  knowledgePacks: () => request("/knowledge"),
+  createKnowledgePack: (name, description = "") => request("/knowledge", { method: "POST", body: { name, description } }),
+  deleteKnowledgePack: (id) => request(`/knowledge/${id}`, { method: "DELETE" }),
+  uploadKnowledgeDoc: async (packId, file) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    const res = await fetch(`${BASE}/knowledge/${packId}/upload`, { method: "POST", body: fd });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : `Upload failed (${res.status})`);
+    return data;
+  },
+  personas: () => request("/personas"),
+  createPersona: (payload) => request("/personas", { method: "POST", body: payload }),
+  deletePersona: (id) => request(`/personas/${id}`, { method: "DELETE" }),
   rename: (id, title) => request(`/chats/${id}`, { method: "PATCH", body: { title } }),
   remove: (id) => request(`/chats/${id}`, { method: "DELETE" }),
 };

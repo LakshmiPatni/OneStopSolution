@@ -19,7 +19,7 @@ function groupChats(conversations) {
 
 export default function Sidebar({
   open, conversations, activeId, query, onQuery, onSelect, onNew, onRename, onDelete,
-  theme, onToggleTheme, onClose, availableModels = 0, onOpenHealth,
+  theme, onToggleTheme, onClose, availableModels = 0, onOpenHealth, onOpenLibrary,
 }) {
   const [editingId, setEditingId] = useState(null);
   const [draft, setDraft] = useState("");
@@ -154,15 +154,24 @@ export default function Sidebar({
             title="Provider health & routing telemetry"
           >
             <span className={`h-2 w-2 rounded-full ${availableModels > 0 ? "bg-emerald-500" : "bg-amber-500"}`} />
-            <span>{availableModels > 0 ? `${availableModels} models ready` : "Provider status"}</span>
+            <span>{availableModels > 0 ? `${availableModels} ready` : "Status"}</span>
           </button>
-          <button
-            onClick={onToggleTheme}
-            className="rounded-lg px-2 py-1 transition duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            title={theme === "dark" ? "Switch to Warm Light" : "Switch to Warm Dark"}
-          >
-            {theme === "dark" ? "☀" : "☾"}
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              onClick={onOpenLibrary}
+              className="rounded-lg px-2 py-1 transition duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              title="Knowledge Packs & @Personas Library"
+            >
+              📚 Library
+            </button>
+            <button
+              onClick={onToggleTheme}
+              className="rounded-lg px-2 py-1 transition duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              title={theme === "dark" ? "Switch to Warm Light" : "Switch to Warm Dark"}
+            >
+              {theme === "dark" ? "☀" : "☾"}
+            </button>
+          </div>
         </div>
       </aside>
     </>

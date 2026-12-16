@@ -5,9 +5,11 @@ import ModelSelect from "./ModelSelect.jsx";
 export default function Composer({
   pending, onRemove, onAddFiles, onSend, onStop, streaming, disabled, focusKey,
   webMode, onWebMode, agentMode, onAgentMode, models, modelChoice, onModelChoice,
-  centered = false,
+  centered = false, personas = [], knowledgePacks = [],
+  selectedPersona = null, onSelectPersona, selectedPacks = [], onTogglePack,
 }) {
   const [text, setText] = useState("");
+  const [mentionQuery, setMentionQuery] = useState(null);
   const fileInput = useRef(null);
   const textareaRef = useRef(null);
 
@@ -35,6 +37,23 @@ export default function Composer({
   }
 
   const canSend = !disabled && (text.trim() || pending.length > 0);
+  const qLower = (mentionQuery ?? "").toLowerCase();
+  const matchingPersonas = mentionQuery === null ? [] : personas.filter((p) => p.handle.toLowerCase().includes(qLower) || p.name.toLowerCase().includes(qLower));
+  const matchingPacks = mentionQuery === null ? [] : knowledgePacks.filter((k) => k.name.toLowerCase().includes(qLower));
+
+  function handleTextChange(val) {
+    setText(val);
+    const m = val.match(/(?:^|\s)@([^\s@]*)$/);
+    setMentionQuery(m ? m[1] : null);
+  }
+
+  function pickMention(kind, item) {
+    setText((prev) => prev.replace(/(?:^|\s)@([^\s@]*)$/, (full) => (full.startsWith(" ") ? " " : "")));
+    setMentionQuery(null);
+    if (kind === "persona") onSelectPersona?.(item);
+    else onTogglePack?.(item);
+    textareaRef.current?.focus();
+  }
   const pillSelect =
     "min-w-0 max-w-[9.5rem] rounded-lg border bg-transparent px-2 py-1 text-xs transition duration-150 focus:outline-none";
 
@@ -49,6 +68,53 @@ export default function Composer({
   return (
     <form onSubmit={submit} className={wrapperClass} style={wrapperStyle}>
       <div className="mx-auto max-w-3xl">
+        {mentionQuery !== null && (matchingPersonas.length > 0 || matchingPacks.length > 0) && (
+          <div
+            style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-subtle)", color: "var(--text-primary)" }}
+            className="mb-2 max-h-56 overflow-y-auto rounded-2xl border p-2 shadow-xl"
+          >
+            {matchingPersonas.length > 0 && (
+              <div className="mb-1.5">
+                <p className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
+                  Personas
+                </p>
+                {matchingPersonas.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => pickMention("persona", p)}
+                    className="flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)]"
+                  >
+                    <span>
+                      <span className="font-mono font-semibold" style={{ color: "var(--accent)" }}>{p.handle}</span>
+                      <span className="ml-2">{p.name}</span>
+                    </span>
+                    <span className="truncate max-w-[14rem]" style={{ color: "var(--text-muted)" }}>{p.system_prompt}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+            {matchingPacks.length > 0 && (
+              <div>
+                <p className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
+                  Knowledge Packs
+                </p>
+                {matchingPacks.map((k) => (
+                  <button
+                    key={k.id}
+                    type="button"
+                    onClick={() => pickMention("pack", k)}
+                    className="flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)]"
+                  >
+                    <span>📚 {k.name}</span>
+                    <span style={{ color: "var(--text-muted)" }}>{k.doc_count} docs</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         <div
           style={{
             backgroundColor: "var(--bg-surface)",
@@ -56,6 +122,29 @@ export default function Composer({
           }}
           className="rounded-[20px] border px-4 py-3 shadow-sm transition duration-150"
         >
+          {(selectedPersona || selectedPacks.length > 0) && (
+            <div className="mb-2 flex flex-wrap gap-1.5">
+              {selectedPersona && (
+                <span
+                  style={{ borderColor: "var(--accent)", backgroundColor: "rgba(217, 119, 87, 0.14)", color: "var(--accent)" }}
+                  className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-xs"
+                >
+                  {selectedPersona.handle}
+                  <button type="button" onClick={() => onSelectPersona?.(null)} className="hover:opacity-75">×</button>
+                </span>
+              )}
+              {selectedPacks.map((pk) => (
+                <span
+                  key={pk.id}
+                  style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-hover)", color: "var(--text-primary)" }}
+                  className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs"
+                >
+                  📚 {pk.name}
+                  <button type="button" onClick={() => onTogglePack?.(pk)} className="hover:opacity-75">×</button>
+                </span>
+              ))}
+            </div>
+          )}
           {pending.length > 0 && (
             <div className="mb-2.5 flex flex-wrap gap-2">
               {pending.map((a, i) => (
@@ -91,7 +180,7 @@ export default function Composer({
             key={focusKey}
             rows={centered ? 2 : 1}
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => handleTextChange(e.target.value)}
             onPaste={onPaste}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) submit(e);
@@ -123,6 +212,15 @@ export default function Composer({
                   e.target.value = "";
                 }}
               />
+              <button
+                type="button"
+                onClick={() => setMentionQuery((q) => (q === null ? "" : null))}
+                style={{ borderColor: "var(--border-subtle)", color: mentionQuery !== null ? "var(--accent)" : "var(--text-muted)" }}
+                className="flex h-8 w-8 items-center justify-center rounded-lg border font-mono text-xs transition duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                title="Mention @Persona or Knowledge Pack"
+              >
+                @
+              </button>
               <button
                 type="button"
                 onClick={() => onWebMode(webMode === "off" ? "auto" : webMode === "auto" ? "always" : "off")}
