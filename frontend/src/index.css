@@ -1,0 +1,109 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-app: #1F1E1B;
+  --bg-surface: #2A2925;
+  --bg-sidebar: #181715;
+  --bg-user-bubble: #2D2B26;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --text-primary: #ECEAE4;
+  --text-muted: #9B988F;
+  --accent: #D97757;
+  --accent-hover: #E28566;
+  --code-bg: #161513;
+}
+
+html.light {
+  --bg-app: #FAF9F5;
+  --bg-surface: #FFFFFF;
+  --bg-sidebar: #F2F0E8;
+  --bg-user-bubble: #EFECE3;
+  --bg-hover: rgba(31, 30, 27, 0.05);
+  --border-subtle: rgba(31, 30, 27, 0.10);
+  --text-primary: #1F1E1B;
+  --text-muted: #6B6860;
+  --accent: #C96442;
+  --accent-hover: #B55535;
+  --code-bg: #F4F2EA;
+}
+
+body {
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+  transition: background-color 180ms ease, color 180ms ease;
+}
+
+.font-serif-display {
+  font-family: "Newsreader", Georgia, serif;
+}
+
+code,
+pre,
+.font-mono {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-subtle);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* Editorial prose overrides */
+.prose {
+  --tw-prose-body: var(--text-primary);
+  --tw-prose-headings: var(--text-primary);
+  --tw-prose-bold: var(--text-primary);
+  --tw-prose-links: var(--accent);
+  --tw-prose-code: var(--text-primary);
+  --tw-prose-quotes: var(--text-muted);
+  --tw-prose-counters: var(--text-muted);
+  --tw-prose-bullets: var(--text-muted);
+  --tw-prose-hr: var(--border-subtle);
+  line-height: 1.65;
+}
+
+.prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.9rem 0;
+  font-size: 0.875rem;
+}
+
+.prose th,
+.prose td {
+  border: 1px solid var(--border-subtle);
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+}
+
+.prose th {
+  background-color: var(--bg-hover);
+  font-weight: 600;
+}
+
+/* Compatibility for HealthDrawer / lazy components using zinc utilities in light mode */
+.light .bg-zinc-950 { background-color: var(--bg-app); }
+.light .bg-zinc-900 { background-color: var(--bg-sidebar); }
+.light .border-zinc-800 { border-color: var(--border-subtle); }
+.light .border-zinc-700 { border-color: var(--border-subtle); }
+.light .text-zinc-300,
+.light .text-zinc-200,
+.light .text-zinc-100 { color: var(--text-primary); }
+.light .text-zinc-400,
+.light .text-zinc-500 { color: var(--text-muted); }
